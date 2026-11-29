@@ -548,6 +548,61 @@ static void glyphRunTests(ILAVFSettingsInternal *settings)
     check(f.live == 0, "glyph run packet ownership");
     puts("PASS: caption glyph runs merge only glyphs one em wide in the caption font");
 }
+static void captionSizeTests(ILAVFSettingsInternal *settings)
+{
+    struct SizeCase
+    {
+        std::vector<uint8_t> controls;
+        std::vector<uint8_t> glyph;
+        const char *utf8;
+        int fontSize;
+        int scaleX;
+    };
+    const std::vector<SizeCase> cases = {
+        {{0x8a}, {0x24, 0x22}, "\xE3\x81\x82", 72, 100},              // NSZ
+        {{0x88}, {0x24, 0x22}, "\xE3\x81\x82", 36, 100},              // SSZ / ruby
+        {{0x89}, {0x24, 0x22}, "\xE3\x81\x82", 72, 50},               // MSZ fullwidth glyph
+        {{0x89}, {0x0e, 0x41}, "A", 72, 100},                         // MSZ halfwidth replacement
+        {{0x8a, 0x8b, 0x44}, {0x24, 0x22}, "\xE3\x81\x82", 72, 200}, // double width
+        {{0x8a, 0x8b, 0x41}, {0x24, 0x22}, "\xE3\x81\x82", 144, 50}, // double height
+        {{0x8a, 0x8b, 0x45}, {0x24, 0x22}, "\xE3\x81\x82", 144, 100},// double both axes
+        // SSM: an 18 x 36 composition cell, independently of the size controls.
+        {{0x9b, '1', '8', ';', '3', '6', 0x20, 0x57}, {0x24, 0x22}, "\xE3\x81\x82", 72, 50},
+    };
+    for (const auto &c : cases)
+    {
+        std::vector<uint8_t> bytes{0x0c};
+        bytes.insert(bytes.end(), c.controls.begin(), c.controls.end());
+        bytes.insert(bytes.end(), {0x1c, 0x41, 0x41}); // APS(1, 1)
+        // Two cells also exercise merging with tracking after size conversion.
+        bytes.insert(bytes.end(), c.glyph.begin(), c.glyph.end());
+        bytes.insert(bytes.end(), c.glyph.begin(), c.glyph.end());
+        CCritSec lock;
+        Feed f{{{0, 0, pes(bytes)}, {1, 250, {0, 0, 0, 0}},
+                {0, 500, pes({0x0c})}, {1, 1000, {0, 0, 0, 0}}}};
+        {
+            Demuxer d(&lock, settings, f);
+            auto texts = eventTexts(drain(d, f));
+            int glyphCount = 0;
+            for (const auto &text : texts)
+            {
+                if (text.find(c.utf8) == std::string::npos)
+                    continue;
+                const std::string fs = "{\\fs" + std::to_string(c.fontSize) + "}";
+                check(text.find(fs) != std::string::npos, "caption font size follows vertical size");
+                const std::string scale = "{\\fscx" + std::to_string(c.scaleX) + "}";
+                check(c.scaleX == 100 ? text.find("\\fscx") == std::string::npos
+                                     : text.find(scale) != std::string::npos,
+                      "caption horizontal scale preserves the requested glyph aspect");
+                for (size_t at = 0; (at = text.find(c.utf8, at)) != std::string::npos; at += strlen(c.utf8))
+                    ++glyphCount;
+            }
+            check(glyphCount == 2, "size-controlled caption keeps both cells");
+        }
+        check(f.live == 0, "size-controlled caption packet ownership");
+    }
+    puts("PASS: caption size controls, halfwidth replacement and rectangular composition cells");
+}
 static int seekStub(AVFormatContext *, int, int64_t, int)
 {
     return 0;
@@ -848,6 +903,7 @@ int wmain(int argc, wchar_t **argv)
         timelineTests(settings);
         profileTests(settings);
         glyphRunTests(settings);
+        captionSizeTests(settings);
         seekableTests(settings);
         eitTests(settings);
         videoHelperTests();
