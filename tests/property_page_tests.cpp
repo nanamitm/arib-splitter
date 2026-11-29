@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "../include/LAVAudioSettings.h"
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
@@ -16,6 +17,33 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 static void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
+struct AudioStatus : ILAVAudioStatus {
+    ULONG refs = 1;
+    int channels = 0, maxChannel = -1;
+    bool enabled = false;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (id != IID_IUnknown && id != __uuidof(ILAVAudioStatus)) return E_NOINTERFACE;
+        *out = this; AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+    BOOL STDMETHODCALLTYPE IsSampleFormatSupported(LAVAudioSampleFormat) override { return TRUE; }
+    HRESULT STDMETHODCALLTYPE GetDecodeDetails(LPCSTR* codec, LPCSTR* format, int* count, int* rate, DWORD* mask) override {
+        *codec = "pcm"; return GetOutputDetails(format, count, rate, mask);
+    }
+    HRESULT STDMETHODCALLTYPE GetOutputDetails(LPCSTR* format, int* count, int* rate, DWORD* mask) override {
+        *format = "fp32"; *count = channels; *rate = 48000; *mask = 0; return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE EnableVolumeStats() override { enabled = true; return S_OK; }
+    HRESULT STDMETHODCALLTYPE DisableVolumeStats() override { enabled = false; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetChannelVolumeAverage(WORD channel, float* db) override {
+        if ((int)channel > maxChannel) maxChannel = channel;
+        if (channel >= channels || channel >= 8) return E_INVALIDARG;
+        *db = -10.0f; return S_OK;
+    }
+};
 struct Site : IPropertyPageSite {
     ULONG refs = 1;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
@@ -79,6 +107,7 @@ int wmain(int argc, wchar_t** argv) {
                 CLSID status;
                 CLSIDFromString(L"{C5489907-9B61-4589-8000-2D8E07F8D76C}", &status);
                 pageIds.push_back(status); // Also test Status without a connected audio stream.
+                for (int n = 0; n < 4; ++n) pageIds.push_back(status);
             }
             for (ULONG i = 0; i < pageIds.size(); ++i) {
                 if (preview && i != static_cast<ULONG>(_wtoi(argv[3]))) continue;
@@ -89,6 +118,10 @@ int wmain(int argc, wchar_t** argv) {
                 Site site;
                 check(SUCCEEDED(page->SetPageSite(&site)), "page site");
                 IUnknown* object = filter;
+                AudioStatus status;
+                const int channelCounts[] = {0, 2, 8, 24};
+                const bool statusTest = filterIndex && i >= 4;
+                if (statusTest) { status.channels = channelCounts[i - 4]; object = &status; }
                 check(SUCCEEDED(page->SetObjects(1, &object)), "page object");
                 PROPPAGEINFO info{sizeof(info)}; check(SUCCEEDED(page->GetPageInfo(&info)), "page info");
                 std::wstring title = L"ARIB theme preview - " + std::wstring(info.pszTitle);
@@ -103,6 +136,11 @@ int wmain(int argc, wchar_t** argv) {
                     const HRESULT initialDirty = page->IsPageDirty();
                     HWND dialog = FindWindowExW(host, nullptr, L"#32770", nullptr);
                     check(dialog != nullptr, "page dialog");
+                    if (statusTest) {
+                        SendMessageW(dialog, WM_TIMER, 1, 0);
+                        const int expected = (status.channels < 8 ? status.channels : 8) - 1;
+                        check(status.enabled && status.maxChannel == expected, "volume display stays within eight controls");
+                    }
                     if (preview) { ShowWindow(host, SW_SHOW); ShowWindow(host, SW_SHOW); UpdateWindow(host); }
                     for (int mode = 0; mode < (preview ? 1 : 3); ++mode) {
                         bool dark = preview ? wcscmp(argv[4], L"dark") == 0 : mode != 1;
@@ -120,6 +158,7 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     if (preview) { MSG msg; while (IsWindow(host) && GetMessageW(&msg, nullptr, 0, 0) > 0) { if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) break; TranslateMessage(&msg); DispatchMessageW(&msg); } }
                     check(SUCCEEDED(page->Deactivate()), "deactivate");
+                    if (statusTest) check(!status.enabled, "closing status disables volume measurements");
                 }
                 DestroyWindow(host);
                 page->SetObjects(0, nullptr); page->SetPageSite(nullptr);

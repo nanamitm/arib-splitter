@@ -1026,7 +1026,7 @@ HRESULT CLAVAudioStatusProp::OnDeactivate()
 
 void CLAVAudioStatusProp::UpdateVolumeDisplay()
 {
-    for (int i = 0; i < m_nChannels; ++i)
+    for (int i = 0; i < m_nChannels && i < MAX_CHANNELS; ++i)
     {
         float fDB = 0.0f;
         if (SUCCEEDED(m_pAudioStatus->GetChannelVolumeAverage(i, &fDB)))
