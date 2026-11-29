@@ -344,17 +344,29 @@ void CLAVFDemuxer::DropAribPendingCaption()
     m_aribPendingExtras.clear();
 }
 
-// The above plus everything queued for output. Used on seek and whenever the
-// subtitle selection changes, so packets addressed to the previous pin, or to
-// the previous position on the timeline, are not delivered late.
-void CLAVFDemuxer::FlushAribPendingPackets()
+// On seek drop everything queued for output. A subtitle selection change only
+// drops subtitles: the A/V packet behind a caption batch still has to be delivered.
+void CLAVFDemuxer::FlushAribPendingPackets(bool keepAV)
 {
     DropAribPendingCaption();
-    m_aribLatestAVTime = 0;
+    if (!keepAV)
+    {
+        m_aribLatestAVTime = 0;
+        m_aribAVDiscontinuity = false;
+    }
     m_aribCaptionLead.clear();
-    for (auto *p : m_aribRegionQueue)
-        delete p;
-    m_aribRegionQueue.clear();
+    for (auto it = m_aribRegionQueue.begin(); it != m_aribRegionQueue.end();)
+    {
+        Packet *p = *it;
+        if (keepAV && (p->StreamId == (DWORD)m_dActiveStreams[video] ||
+                       p->StreamId == (DWORD)m_dActiveStreams[audio]))
+            ++it;
+        else
+        {
+            delete p;
+            it = m_aribRegionQueue.erase(it);
+        }
+    }
 }
 
 void CLAVFDemuxer::CleanupAribDecoders()
@@ -854,14 +866,116 @@ static constexpr REFERENCE_TIME kAribCaptionCommitInterval = 5000LL * 10000LL;
 
 // A/V is muxed ahead of captions, so the latest A/V timestamp read can be past
 // the PTS of the next caption PES. Commit only up to the A/V time minus the
-// largest lead seen on this caption stream, less this margin for mux jitter, so
-// a later clear or replacement never lands inside an interval already sent.
+// largest lead seen on this caption stream, less this margin for mux jitter.
+// AribCommitTime also inspects upcoming packets before making an interval final.
 static constexpr REFERENCE_TIME kAribCaptionCommitGuard = 300LL * 10000LL;
 
 // An A/V timestamp this far from the A/V clock is a discontinuity, such as a
 // program boundary in a recording, rather than interleaving. Matches the
 // splitter's MAX_PTS_SHIFT.
 static constexpr REFERENCE_TIME kAribTimestampDiscontinuity = 5000LL * 10000LL;
+
+// Bound both read latency and retained input when an indefinite caption has no
+// following PES. These are look-ahead limits, not extra ASS display duration.
+static constexpr REFERENCE_TIME kAribReadAheadDuration = 5000LL * 10000LL;
+static constexpr size_t kAribReadAheadPackets = 4096;
+static constexpr size_t kAribReadAheadBytes = 16 * 1024 * 1024;
+
+static size_t AribReadAheadPacketBytes(const AVPacket *packet)
+{
+    size_t bytes = sizeof(*packet) + (size_t)(std::max)(packet->size, 0);
+    for (int i = 0; i < packet->side_data_elems; ++i)
+        bytes += packet->side_data[i].size;
+    return bytes;
+}
+
+int CLAVFDemuxer::ReadFrame(AVPacket *packet)
+{
+    if (!m_aribReadAhead.empty())
+    {
+        AVPacket *front = m_aribReadAhead.front();
+        m_aribReadAhead.pop_front();
+        m_aribReadAheadBytes -= AribReadAheadPacketBytes(front);
+        av_packet_move_ref(packet, front);
+        av_packet_free(&front);
+        return 0;
+    }
+    if (m_aribReadAheadResult < 0)
+    {
+        const int result = m_aribReadAheadResult;
+        m_aribReadAheadResult = 0;
+        return result;
+    }
+    return av_read_frame(m_avFormat, packet);
+}
+
+void CLAVFDemuxer::FlushAribReadAhead()
+{
+    for (AVPacket *packet : m_aribReadAhead)
+        av_packet_free(&packet);
+    m_aribReadAhead.clear();
+    m_aribReadAheadBytes = 0;
+    m_aribReadAheadResult = 0;
+}
+
+REFERENCE_TIME CLAVFDemuxer::AribCommitTime(int pendingKey, REFERENCE_TIME now)
+{
+    // Live/network sources can block for each packet. Only prefetch seekable
+    // input; a packet/time budget alone cannot bound a network read's wall time.
+    if (!m_aribReadAheadEnabled)
+        return now;
+    // A later clear can have more mux delay than any PES observed so far. Inspect
+    // a bounded part of the input without delivering it, and never commit past
+    // the next PES for this caption type. Decode it normally when its turn comes.
+    size_t index = 0;
+    while (true)
+    {
+        if (index == m_aribReadAhead.size())
+        {
+            if (m_aribReadAheadResult < 0 || m_aribReadAhead.size() >= kAribReadAheadPackets ||
+                m_aribReadAheadBytes >= kAribReadAheadBytes)
+                break;
+            AVPacket *packet = av_packet_alloc();
+            if (!packet)
+                return Packet::INVALID_TIME;
+            int result;
+            try
+            {
+                result = av_read_frame(m_avFormat, packet);
+            }
+            catch (...)
+            {
+                result = AVERROR(EIO);
+            }
+            if (result < 0)
+            {
+                av_packet_free(&packet);
+                m_aribReadAheadResult = result;
+                break;
+            }
+            m_aribReadAheadBytes += AribReadAheadPacketBytes(packet);
+            m_aribReadAhead.push_back(packet);
+        }
+        const AVPacket *packet = m_aribReadAhead[index++];
+        if (packet->stream_index < 0 || (unsigned)packet->stream_index >= m_avFormat->nb_streams)
+            continue;
+        const AVStream *stream = m_avFormat->streams[packet->stream_index];
+        const int64_t timestamp = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+        const REFERENCE_TIME rt = ConvertTimestampToRT(timestamp, stream->time_base.num, stream->time_base.den);
+        if (packet->stream_index == pendingKey / 2 && packet->size >= 3 &&
+            packet->data[0] == (pendingKey % 2 ? 0x81 : 0x80))
+            return rt == Packet::INVALID_TIME ? rt : (std::min)(now, rt);
+        if (rt != Packet::INVALID_TIME &&
+            (packet->stream_index == m_dActiveStreams[video] || packet->stream_index == m_dActiveStreams[audio]))
+        {
+            // Do not use a subtitle on another timeline to bound this one.
+            if (_abs64(rt - m_aribLatestAVTime) > kAribTimestampDiscontinuity ||
+                rt >= m_aribLatestAVTime + kAribReadAheadDuration)
+                break;
+        }
+    }
+    return now;
+}
 
 // Commit the elapsed part of a pending caption on A/V progress or a subtitle
 // PES with no new caption. Keep the remaining part pending so a later clear or
@@ -935,16 +1049,27 @@ Packet *CLAVFDemuxer::ResendAribPendingCaption(int pendingKey, REFERENCE_TIME no
 // caption of a file is not lost. endTime bounds it; a caption-only input may have
 // neither a duration nor an A/V clock, and then the committed stop is all there
 // is to go on.
-void CLAVFDemuxer::DrainAribPendingCaptions(REFERENCE_TIME endTime)
+void CLAVFDemuxer::DrainAribPendingCaptions(REFERENCE_TIME endTime, REFERENCE_TIME nextAVTime)
 {
-    for (auto &entry : m_aribPendingPackets)
+    for (auto it = m_aribPendingPackets.begin(); it != m_aribPendingPackets.end();)
     {
-        Packet *pending = entry.second;
-        entry.second = nullptr;
-        auto &extras = m_aribPendingExtras[entry.first];
+        const int key = it->first;
+        Packet *pending = it->second;
+        const REFERENCE_TIME delay = m_aribPendingDelay[key];
+        // Subtitle PES can cross a program boundary before the A/V streams do.
+        // Such a caption belongs to the new clock; leave it pending for that clock.
+        if (pending && nextAVTime != Packet::INVALID_TIME &&
+            _abs64(pending->rtStart - delay - endTime) > kAribTimestampDiscontinuity &&
+            _abs64(pending->rtStart - delay - nextAVTime) <= kAribTimestampDiscontinuity)
+        {
+            ++it;
+            continue;
+        }
+        it = m_aribPendingPackets.erase(it);
+        auto &extras = m_aribPendingExtras[key];
         REFERENCE_TIME stop =
-            (endTime <= 0) ? (pending ? pending->rtStop : 0) : endTime + m_aribPendingDelay[entry.first];
-        if (pending && m_aribPendingExplicit.count(entry.first))
+            (endTime <= 0) ? (pending ? pending->rtStop : 0) : endTime + delay;
+        if (pending && m_aribPendingExplicit.count(key))
             stop = (std::min)(stop, pending->rtStop);
 
         if (pending && stop > pending->rtStart)
@@ -963,12 +1088,10 @@ void CLAVFDemuxer::DrainAribPendingCaptions(REFERENCE_TIME endTime)
             for (Packet *extra : extras)
                 delete extra;
         }
-        extras.clear();
+        m_aribPendingExtras.erase(key);
+        m_aribPendingDelay.erase(key);
+        m_aribPendingExplicit.erase(key);
     }
-    m_aribPendingPackets.clear();
-    m_aribPendingExtras.clear();
-    m_aribPendingDelay.clear();
-    m_aribPendingExplicit.clear();
 }
 
 
@@ -1944,6 +2067,7 @@ trynoformat:
              (long long)(time(nullptr) - m_timeOpening));
     m_timeOpening = 0;
 
+    m_aribReadAheadEnabled = m_avFormat->pb && (m_avFormat->pb->seekable & AVIO_SEEKABLE_NORMAL);
     CHECK_HR(hr = InitAVFormat(pszFileName, bForce));
 
     SAFE_CO_FREE(fileName);
@@ -2457,6 +2581,7 @@ done:
 
 void CLAVFDemuxer::CleanupAVFormat()
 {
+    FlushAribReadAhead();
     FlushMVCExtensionQueue();
     if (m_avFormat)
     {
@@ -2494,9 +2619,9 @@ HRESULT CLAVFDemuxer::SetActiveStream(StreamType type, int pid)
         UpdateForcedSubtitleStream(pid);
     else if (type == subpic)
     {
-        // Anything still queued belongs to the previous selection.
+        // Queued subtitles belong to the previous selection; preserve A/V.
         if (pid != m_dActiveStreams[subpic])
-            FlushAribPendingPackets();
+            FlushAribPendingPackets(true);
         if (pid != (int)LATE_ARIB_SUBTITLE_PID)
         {
             m_LateAribSubtitleStream = -1;
@@ -3030,7 +3155,7 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
         // if the packet is empty, read from actual file
         if (pkt.data == nullptr)
         {
-            DBG_TIMING("av_read_frame", 30, result = av_read_frame(m_avFormat, &pkt))
+            DBG_TIMING("av_read_frame", 30, result = ReadFrame(&pkt))
         }
     }
     catch (...)
@@ -3046,7 +3171,9 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
     else if (result == AVERROR_EOF)
     {
         DbgLog((LOG_TRACE, 10, L"::GetNextPacket(): End of File reached"));
-        DrainAribPendingCaptions((std::max)(m_aribLatestAVTime, GetDuration()));
+        // Container duration is not a timestamp on the new clock after a reset.
+        DrainAribPendingCaptions(m_aribAVDiscontinuity ? m_aribLatestAVTime :
+                                 (std::max)(m_aribLatestAVTime, GetDuration()));
         if (!m_aribRegionQueue.empty())
         {
             *ppPacket = m_aribRegionQueue.front();
@@ -3380,6 +3507,18 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
                             if (it == m_aribPendingPackets.end() || !it->second)
                                 return nullptr;
                             Packet *p = it->second;
+                            const REFERENCE_TIME oldDelay = m_aribPendingDelay[sid];
+                            const REFERENCE_TIME oldStart = p->rtStart - oldDelay;
+                            const REFERENCE_TIME newStart = stopBound - delayHns;
+                            // A replacement on the new clock may precede the A/V
+                            // reset too. Finish the old caption on the old clock,
+                            // rather than deleting it (backward jump) or extending
+                            // it through the timestamp gap (forward jump).
+                            if (m_aribLatestAVTime > 0 &&
+                                _abs64(newStart - m_aribLatestAVTime) > kAribTimestampDiscontinuity &&
+                                _abs64(oldStart - m_aribLatestAVTime) <=
+                                    kAribTimestampDiscontinuity + kAribCaptionCommitGuard)
+                                stopBound = m_aribLatestAVTime + oldDelay;
                             it->second = nullptr;
                             m_aribPendingPackets.erase(it);
                             m_aribPendingDelay.erase(sid);
@@ -3642,7 +3781,8 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
                 // timeline's maximum and stall or misplace every later caption.
                 ARIB_LOG("[ARIB] A/V timestamp discontinuity %lld -> %lld\n",
                          (long long)m_aribLatestAVTime, (long long)pPacket->rtStop);
-                DrainAribPendingCaptions(m_aribLatestAVTime);
+                DrainAribPendingCaptions(m_aribLatestAVTime, pPacket->rtStop);
+                m_aribAVDiscontinuity = true;
                 m_aribCaptionLead.clear();
                 m_aribLatestAVTime = pPacket->rtStop;
             }
@@ -3663,7 +3803,15 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
                                               (lead != m_aribCaptionLead.end() ? lead->second : 0) -
                                               kAribCaptionCommitGuard;
             const size_t batchStart = m_aribRegionQueue.size();
-            if (Packet *caption = ResendAribPendingCaption(key, commitTime))
+            auto pending = m_aribPendingPackets.find(key);
+            const REFERENCE_TIME stop = commitTime + m_aribPendingDelay[key];
+            const Packet *packet = pending->second;
+            // Only pay for look-ahead when this A/V packet could actually commit
+            // an interval (or reach an explicit deadline).
+            const bool canCommit = packet && stop > packet->rtStart &&
+                (stop - packet->rtStart >= kAribCaptionCommitInterval ||
+                 (m_aribPendingExplicit.count(key) && stop >= packet->rtStop));
+            if (Packet *caption = ResendAribPendingCaption(key, canCommit ? AribCommitTime(key, commitTime) : commitTime))
                 m_aribRegionQueue.insert(m_aribRegionQueue.begin() + batchStart, caption);
         }
         if (!m_aribRegionQueue.empty())
@@ -3984,6 +4132,7 @@ STDMETHODIMP CLAVFDemuxer::Reset()
 
 void CLAVFDemuxer::FlushOnSeek()
 {
+    FlushAribReadAhead();
     for (unsigned i = 0; i < m_avFormat->nb_streams; i++)
     {
         init_parser(m_avFormat, m_avFormat->streams[i]);

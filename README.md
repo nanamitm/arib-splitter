@@ -250,6 +250,20 @@ ASS output so that vertical-layout captions appear at their correct coordinates.
 
 ## Notes
 
+### Caption timing
+
+Before committing a caption interval on seekable input, the demuxer inspects
+upcoming packets for a clear or replacement whose mux delay may have increased.
+Look-ahead stops at five seconds of A/V progress, 4,096 packets, or a 16 MiB
+packet-memory budget (the last packet can exceed that budget). Packets are then
+processed in their original input order. Seek discards the prefetched packets;
+changing the subtitle selection preserves queued A/V.
+
+This is bounded look-ahead: a subtitle PES delayed beyond those limits can still
+arrive after part of its display interval has been committed. Non-seekable input
+uses the existing timing guard without prefetch, avoiding extra blocking reads
+on live sources. Already delivered ASS intervals cannot be shortened retroactively.
+
 ### Property page theme
 
 Splitter and Audio Decoder property pages follow the Windows app light/dark
