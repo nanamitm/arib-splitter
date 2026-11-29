@@ -58,6 +58,8 @@ class CLAVOutputPin
     HRESULT DecideBufferSize(IMemAllocator *pAlloc, ALLOCATOR_PROPERTIES *pProperties);
     HRESULT CheckMediaType(const CMediaType *pmt);
     HRESULT GetMediaType(int iPosition, CMediaType *pmt);
+    HRESULT SetMediaType(const CMediaType *pmt);
+    STDMETHODIMP ConnectionMediaType(AM_MEDIA_TYPE *pmt);
     HRESULT Active();
     HRESULT Inactive();
 
@@ -124,18 +126,18 @@ class CLAVOutputPin
         m_StreamMT = *mt;
     }
 
-    CMediaType &GetActiveMediaType() { return m_mt; }
+    CMediaType GetActiveMediaType()
+    {
+        CAutoLock lock(&m_csMT);
+        return m_mt;
+    }
 
     BOOL IsVideoPin() { return m_pinType == CBaseDemuxer::video || m_pinType == CBaseDemuxer::video_el; }
     BOOL IsAudioPin() { return m_pinType == CBaseDemuxer::audio; }
     BOOL IsSubtitlePin() { return m_pinType == CBaseDemuxer::subpic; }
     CBaseDemuxer::StreamType GetPinType() { return m_pinType; }
 
-    HRESULT QueueFromParser(Packet *pPacket)
-    {
-        m_queue.Queue(pPacket);
-        return S_OK;
-    }
+    HRESULT QueueFromParser(Packet *pPacket);
 
     HRESULT GetQueueSize(int &samples, int &size);
 
@@ -164,6 +166,8 @@ class CLAVOutputPin
     void MakeISCRHappy();
 
   private:
+    // Delivery must never acquire the filter lock: Stop/Inactive can hold it
+    // while joining this worker. Media type readers/writers share this lock.
     CCritSec m_csMT;
     std::deque<CMediaType> m_mts;
     CPacketQueue m_queue;

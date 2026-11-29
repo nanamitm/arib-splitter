@@ -44,6 +44,11 @@ and the Release x64 solution, then run these tests again.
   H.264 tests verify that EOF drains the last Annex B NAL and access unit before
   the end-of-stream notification, preserving timestamps and flags, while a seek
   flush discards buffered data.
+  Audio header tests cover short/header-only AAC (with and without CRC) and LPCM,
+  including an incomplete AAC packet emitted by the real FFmpeg parser at EOF,
+  and count input buffer releases. Delivery tests hold the filter lock during a
+  format-changing packet, flush, and worker shutdown to catch lock-order hangs;
+  they also verify updated media types and packet/sample reference release.
 
 - `property_page_tests.cpp` loads both filter DLLs without registration and tests
   all six filter-owned pages, including Audio Status. It switches dark/light/dark,

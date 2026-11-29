@@ -83,13 +83,17 @@ HRESULT CStreamParser::Parse(const GUID &gSubtype, Packet *pPacket)
     }
     else if (m_gSubtype == MEDIASUBTYPE_HDMV_LPCM_AUDIO)
     {
-        pPacket->RemoveHead(4);
-        Queue(pPacket);
+        if (pPacket->RemoveHead(4) < 0 || pPacket->GetDataSize() == 0)
+            delete pPacket;
+        else
+            Queue(pPacket);
     }
     else if (m_gSubtype == MEDIASUBTYPE_DVD_LPCM_AUDIO)
     {
-        pPacket->RemoveHead(3);
-        Queue(pPacket);
+        if (pPacket->RemoveHead(3) < 0 || pPacket->GetDataSize() == 0)
+            delete pPacket;
+        else
+            Queue(pPacket);
     }
     else if (pPacket->dwFlags & LAV_PACKET_MOV_TEXT)
     {
@@ -467,16 +471,21 @@ HRESULT CStreamParser::ParseAAC(Packet *pPacket)
 {
     BYTE *pData = pPacket->GetData();
 
-    GetBitContext gb;
-    init_get_bits(&gb, pData, AAC_ADTS_HEADER_SIZE * 8);
-    // Check if its really ADTS
-    if (get_bits(&gb, 12) == 0xfff)
+    // Only the first two bytes are needed to recognize ADTS and its CRC flag.
+    // A truncated frame can still be emitted by FFmpeg's parser at EOF.
+    if (pPacket->GetDataSize() >= 2 && (AV_RB16(pData) & 0xfff0) == 0xfff0)
     {
-        skip_bits1(&gb);              /* id */
-        skip_bits(&gb, 2);            /* layer */
-        int crc_abs = get_bits1(&gb); /* protection_absent */
-
-        pPacket->RemoveHead(AAC_ADTS_HEADER_SIZE + 2 * !crc_abs);
+        const bool crcAbsent = (pData[1] & 1) != 0;
+        if (pPacket->RemoveHead(AAC_ADTS_HEADER_SIZE + (crcAbsent ? 0 : 2)) < 0)
+        {
+            delete pPacket;
+            return S_FALSE;
+        }
+    }
+    if (pPacket->GetDataSize() == 0)
+    {
+        delete pPacket;
+        return S_FALSE;
     }
     return Queue(pPacket);
 }

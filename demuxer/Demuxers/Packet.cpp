@@ -96,6 +96,10 @@ int Packet::AppendData(const void *ptr, int len)
 
 int Packet::RemoveHead(int count)
 {
+    if (count < 0 || count > GetDataSize())
+        return -1;
+    if (count == 0)
+        return 0;
     m_Packet->data += count;
     m_Packet->size -= (int)count;
     return 0;
