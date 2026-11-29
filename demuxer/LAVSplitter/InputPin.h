@@ -33,6 +33,8 @@ class CLAVInputPin
     ~CLAVInputPin(void);
 
     HRESULT GetAVIOContext(AVIOContext **ppContext);
+    HRESULT BeginReadFlush();
+    HRESULT EndReadFlush();
 
     DECLARE_IUNKNOWN;
     STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void **ppv);
@@ -69,4 +71,8 @@ class CLAVInputPin
     IStreamSourceControl *m_pStreamControl = nullptr;
 
     BOOL m_bURLSource = false;
+    // Separate from the read/position lock: SyncRead may hold that lock while
+    // waiting for BeginFlush to cancel it.
+    CCritSec m_csReadFlush;
+    LONG m_readFlushing = 0;
 };
