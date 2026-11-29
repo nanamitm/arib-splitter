@@ -425,6 +425,7 @@ HRESULT CLAVAudio::SaveSettings()
 
 void CLAVAudio::ffmpeg_shutdown()
 {
+    m_bDualMonoCapable.store(false, std::memory_order_release);
     m_pAVCodec = nullptr;
     if (m_pAVCtx)
     {
@@ -1020,7 +1021,7 @@ HRESULT CLAVAudio::GetChannelVolumeAverage(WORD nChannel, float *pfDb)
 // to renegotiate when a program switches between stereo and dual mono.
 BOOL CLAVAudio::IsDualMonoCapable() const
 {
-    return m_nCodecId == AV_CODEC_ID_AAC || m_nCodecId == AV_CODEC_ID_AAC_LATM;
+    return m_bDualMonoCapable.load(std::memory_order_acquire);
 }
 
 void CLAVAudio::ApplyDualMonoMode(DWORD dwMode)
@@ -1034,7 +1035,12 @@ void CLAVAudio::ApplyDualMonoMode(DWORD dwMode)
     // The decoder reads this per frame, so switching during playback takes
     // effect on the next frame without re-initialising anything.
     // Our values match the decoder's: 0 = both, 1 = main, 2 = sub.
-    av_opt_set_int(m_pAVCtx->priv_data, "dual_mono_mode", (int64_t)dwMode, 0);
+    if (av_opt_set_int(m_pAVCtx->priv_data, "dual_mono_mode", (int64_t)dwMode, 0) < 0)
+    {
+        // Do not continue advertising a selection the decoder cannot apply.
+        m_bDualMonoCapable.store(false, std::memory_order_release);
+        DbgLog((LOG_ERROR, 10, L"AAC decoder rejected dual mono mode %lu", dwMode));
+    }
 }
 
 // Takes the pending selection, if any, for the caller to apply while it holds
@@ -1089,9 +1095,8 @@ static const WCHAR *const kDualMonoNames[] = {
 // would block for as long as the upstream read-ahead - building a menu during
 // playback then deadlocks against the renderer it is waiting for.
 //
-// m_nCodecId is read without a lock on purpose. It is an aligned 32-bit enum
-// written when the input format is initialised, so a read here cannot tear; at
-// worst it is one format change stale and the submenu appears a menu late.
+// Initialization publishes actual decoder-option support atomically. In
+// particular, current FFmpeg LATM decoders do not expose dual_mono_mode.
 STDMETHODIMP CLAVAudio::Count(DWORD *pcStreams)
 {
     CheckPointer(pcStreams, E_POINTER);
@@ -1654,6 +1659,10 @@ HRESULT CLAVAudio::ffmpeg_init(AVCodecID codec, const void *format, const GUID f
     if (ret >= 0)
     {
         m_pFrame = av_frame_alloc();
+        m_bDualMonoCapable.store(
+            (codec == AV_CODEC_ID_AAC || codec == AV_CODEC_ID_AAC_LATM) && m_pAVCtx->priv_data &&
+                av_opt_find(m_pAVCtx->priv_data, "dual_mono_mode", nullptr, 0, 0) != nullptr,
+            std::memory_order_release);
         DWORD dwDualMono;
         {
             // A selection made while the decoder was closed is applied here, so
@@ -2563,6 +2572,26 @@ HRESULT CLAVAudio::Decode(const BYTE *pDataBuffer, int buffsize, int &consumed, 
         av_packet_unref(m_pDecodePacket);
     }
 
+    if (bFlush && m_pAVCtx && avcodec_is_open(m_pAVCtx))
+    {
+        // Even an empty decoder enters draining state and must be reset before
+        // another segment; FlushDecoder must not treat it as already flushed.
+        m_bJustFlushed = FALSE;
+        // Parser EOF is not decoder EOF. Delayed audio (for example Opus SILK
+        // resampling) is only released after sending a null packet.
+        int ret = avcodec_send_packet(m_pAVCtx, nullptr);
+        if (ret == AVERROR(EAGAIN))
+        {
+            hr = DecodeReceive(hrDeliver);
+            if (FAILED(hr) || FAILED(*hrDeliver))
+                goto fail;
+            ret = avcodec_send_packet(m_pAVCtx, nullptr);
+        }
+        if (ret < 0 && ret != AVERROR_EOF)
+            goto fail;
+        hr = DecodeReceive(hrDeliver);
+    }
+
     av_free(tmpProcessBuf);
     return hr;
 fail:
@@ -2577,7 +2606,7 @@ HRESULT CLAVAudio::DecodeReceive(HRESULT *hrDeliver)
     while (1)
     {
         int ret = avcodec_receive_frame(m_pAVCtx, m_pFrame);
-        if (ret == AVERROR(EAGAIN))
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
             return S_OK;
         else if (ret < 0)
             return E_FAIL;

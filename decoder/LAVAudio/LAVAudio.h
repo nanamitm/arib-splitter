@@ -20,6 +20,7 @@
 #pragma once
 
 #include "LAVAudioSettings.h"
+#include <atomic>
 #include "FloatingAverage.h"
 #include "Media.h"
 #include "BitstreamParser.h"
@@ -350,12 +351,15 @@ class __declspec(uuid("40920401-7808-4AB3-B7EF-6EEAF8C262F0")) CLAVAudio
     // Set when a new selection is waiting to reach the decoder. Guarded by
     // m_csDualMono, consumed at the top of Receive(), which owns m_csReceive.
     BOOL m_bDualMonoPending = FALSE;
+    // Published by initialization/shutdown. Menu calls must not inspect a live
+    // AVCodecContext or wait for the receive lock to determine support.
+    std::atomic<bool> m_bDualMonoCapable{false};
 
     // Push the dual mono selection into the AAC decoder (no-op for other codecs)
     void ApplyDualMonoMode(DWORD dwMode);
     // Hand the pending selection, if any, to a caller holding m_csReceive
     bool TakePendingDualMonoMode(DWORD *pdwMode);
-    // True while the input is a codec that can carry ARIB dual mono
+    // True while the active decoder exposes dual mono selection
     BOOL IsDualMonoCapable() const;
 
     BOOL m_bVolumeStats = FALSE;          // Volume Stats gathering enabled

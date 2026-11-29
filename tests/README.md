@@ -33,6 +33,9 @@ and the Release x64 solution, then run these tests again.
   The actual AAC decoder selection must match the latest setting or still have
   a pending update; initialization and pending-update application are checked too.
   Runtime configuration prevents changes to the user's saved audio settings.
+  It also checks actual AAC/LATM selection capability and retained preferences,
+  and primes the real Opus decoder to verify that EOF queues its delayed samples,
+  repeated EOF does not duplicate them, and a segment flush permits decoding again.
 
 - `splitter_tests.cpp` exercises production input callbacks with a deterministic
   `IAsyncReader`: complete/partial reads, unavailable length, EOF, and signed
