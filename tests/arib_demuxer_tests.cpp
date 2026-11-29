@@ -691,6 +691,87 @@ static int64_t seekTs(void *opaque, int64_t offset, int whence)
 }
 // Audio track names and languages come from the EIT audio component
 // descriptors, matched to the streams by the PMT stream identifier descriptor.
+static void eitTailTests()
+{
+    for (int packetSize : {188, 192, 204})
+    {
+        // The large fixture crosses 64 KiB scan reads, including a boundary
+        // between the 188-byte TS body and the next M2TS prefix / RS trailer.
+        for (int padding : {8, 12000})
+        {
+            for (bool finalEIT : {false, true})
+            {
+                TsBuffer ts;
+                ts.put(0x12, eitSection(0x400, 0, audioComponent(0x10, true, {}), 0x06, 0x00));
+                const auto following = eitSection(0x400, 1, audioComponent(0x10, true, {}, 0x02, "eng"));
+                const auto time = tot(0x06, 0x29, 0x35);
+                ts.put(finalEIT ? 0x14 : 0x12, finalEIT ? time : following);
+                for (int n = 0; n < padding; ++n)
+                    ts.put(0x1FFF, {});
+                ts.put(finalEIT ? 0x12 : 0x14, finalEIT ? following : time);
+                auto raw = std::move(ts.data);
+                ts.data.clear();
+                for (size_t off = 0; off < raw.size(); off += 188)
+                {
+                    if (packetSize == 192)
+                        ts.data.insert(ts.data.end(), 4, 0);
+                    ts.data.insert(ts.data.end(), raw.begin() + off, raw.begin() + off + 188);
+                    if (packetSize == 204)
+                        ts.data.insert(ts.data.end(), 16, 0);
+                }
+                AVIOContext *pb = avio_alloc_context(static_cast<uint8_t *>(av_malloc(4096)), 4096, 0, &ts,
+                                                     readTs, nullptr, seekTs);
+                check(pb != nullptr, "allocate EIT scan I/O");
+                check(avio_seek(pb, 31, SEEK_SET) == 31, "position before EIT scan");
+                AribEITAudio eit;
+                check(AribScanEIT(pb, 0x400, eit), "scan EIT at end of TS");
+                check(eit.firstTime >= 0 && eit.Find(0, 0x10) && eit.Find(1, 0x10),
+                      "scan includes final complete TS body in every record format");
+                check(AribRecordedEvent(eit, 1830, {0x10}) == 1, "tail metadata selects recorded following event");
+                check(avio_tell(pb) == 31, "EIT scan restores caller position");
+                uint8_t next = 0;
+                check(avio_read(pb, &next, 1) == 1 && next == ts.data[31], "EIT scan restores readable bytes");
+                av_freep(&pb->buffer);
+                avio_context_free(&pb);
+            }
+        }
+    }
+    puts("PASS: EIT/TOT at EOF and scan read boundaries in 188/192/204-byte TS");
+}
+static void eitXCSTests()
+{
+    const std::vector<uint8_t> begin = {0x9B, 0x30, 0x20, 0x66};
+    const std::vector<uint8_t> end = {0x9B, 0x31, 0x20, 0x66};
+    const std::vector<uint8_t> alternative = {0x1B, 0x24, 0x42, 0x34, 0x6E}; // Kanji designation, 喜
+    for (bool supported : {true, false})
+    {
+        // ARIB additional kanji U+3402 (㐂), or an unassigned table entry.
+        std::vector<uint8_t> text = supported ? std::vector<uint8_t>{0x75, 0x21}
+                                              : std::vector<uint8_t>{0x76, 0x7E};
+        text.insert(text.end(), begin.begin(), begin.end());
+        text.insert(text.end(), alternative.begin(), alternative.end());
+        text.insert(text.end(), end.begin(), end.end());
+        text.insert(text.end(), {0x24, 0x22}); // normal text resumes with あ
+        const std::string expected = supported ? u8"㐂あ" : u8"喜あ";
+        check(AribDecodeString(text.data(), text.size()) == expected, "XCS chooses original or alternate text");
+        auto sec = eitSection(0x400, 0, audioComponent(0x10, true, text));
+        AribEITAudio eit;
+        check(AribParseEITAudioComponents(sec.data(), sec.size(), 0x400, eit), "parse EIT with XCS text");
+        const auto *component = eit.Find(0, 0x10);
+        check(component && AribAudioComponentName(*component) == expected, "XCS track name has no control bytes");
+    }
+    // Shift changes inside skipped alternatives must still apply afterward.
+    const std::vector<uint8_t> shifts = {0x75, 0x21, 0x9B, 0x30, 0x20, 0x66,
+                                        0x0E, 0x41, 0x9B, 0x31, 0x20, 0x66, 0x42};
+    check(AribDecodeString(shifts.data(), shifts.size()) == u8"㐂Ｂ", "XCS preserves character set shifts");
+    for (size_t n = 0; n < begin.size(); ++n)
+    {
+        std::vector<uint8_t> text{0x24, 0x22};
+        text.insert(text.end(), begin.begin(), begin.begin() + n);
+        check(AribDecodeString(text.data(), text.size()) == u8"あ", "truncated CSI does not leak parameters");
+    }
+    puts("PASS: SI XCS original/fallback selection, track names, shifts and truncated controls");
+}
 static void eitTests(ILAVFSettingsInternal *settings)
 {
     const std::vector<uint8_t> japanese = {0x46, 0x7C, 0x4B, 0x5C, 0x38, 0x6C};
@@ -850,6 +931,8 @@ int wmain(int argc, wchar_t **argv)
         glyphRunTests(settings);
         seekableTests(settings);
         eitTests(settings);
+        eitTailTests();
+        eitXCSTests();
         videoHelperTests();
         puts("ALL DEMUXER TESTS PASSED");
         return 0;
