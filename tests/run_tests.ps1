@@ -35,6 +35,7 @@ try {
     Invoke-Checked '.\bin_x64\audio_tests.exe' @((Join-Path $repoRoot 'bin_x64\ARIBAudio.ax'))
     Invoke-Checked 'cl.exe' ($common + @('tests\property_page_tests.cpp', '/Fo:work\property_page_tests.obj', '/Fe:bin_x64\property_page_tests.exe'))
     Invoke-Checked '.\bin_x64\property_page_tests.exe' @((Join-Path $repoRoot 'bin_x64'))
+    Invoke-Checked (Get-Process -Id $PID).Path @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'package_tests.ps1'))
 } finally {
     Pop-Location
 }

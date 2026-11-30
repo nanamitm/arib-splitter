@@ -1,4 +1,5 @@
 param(
+    [ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9._+-]*\z')]
     [string]$Version = (Get-Date -Format "yyyyMMdd"),
     [ValidateSet("x64")]
     [string]$Platform = "x64",
@@ -9,10 +10,17 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $binDir = Join-Path $repoRoot "bin_$Platform"
-$distRoot = Join-Path $repoRoot "dist"
+$distRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot "dist"))
 $packageName = "ARIBSplitter-$Version-$Platform"
-$packageDir = Join-Path $distRoot $packageName
-$zipPath = Join-Path $distRoot "$packageName.zip"
+$packageDir = [IO.Path]::GetFullPath((Join-Path $distRoot $packageName))
+$zipPath = [IO.Path]::GetFullPath((Join-Path $distRoot "$packageName.zip"))
+foreach ($path in @($packageDir, $zipPath)) {
+    if (-not [string]::Equals([IO.Path]::GetDirectoryName($path), $distRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Package output must be directly inside the dist directory: $path"
+    }
+}
+$aribLicenseSrc = Join-Path $repoRoot "libaribcaption\LICENSE"
+$aribLicensePath = "licenses\libaribcaption\LICENSE"
 
 $payload = @(
     "ARIBSplitter.ax",
@@ -100,6 +108,9 @@ foreach ($file in $rootFiles) {
 if (-not (Test-Path -LiteralPath $iniSrc)) {
     throw "Required package file was not found: $iniSrc"
 }
+if (-not (Test-Path -LiteralPath $aribLicenseSrc -PathType Leaf)) {
+    throw "Required package license was not found: $aribLicenseSrc"
+}
 
 New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
 if (Test-Path -LiteralPath $packageDir) {
@@ -144,6 +155,9 @@ New-Item -ItemType Directory -Force -Path $licenseDir | Out-Null
 Copy-Item -Path (Join-Path $repoRoot "thirdparty\darkmodelib\LICENSE*.md") -Destination $licenseDir
 Copy-Item -LiteralPath (Join-Path $repoRoot "thirdparty\darkmodelib\ARIBSplitter.md") -Destination $licenseDir
 Copy-Item -Path (Join-Path $repoRoot "thirdparty\darkmodelib\docs\LICENSE*.md") -Destination $licenseDir
+$aribLicenseDir = Join-Path $packageDir "licenses\libaribcaption"
+New-Item -ItemType Directory -Force -Path $aribLicenseDir | Out-Null
+Copy-Item -LiteralPath $aribLicenseSrc -Destination (Join-Path $packageDir $aribLicensePath)
 
 $manifest = @(
     "ARIBSplitter release package",
@@ -151,7 +165,7 @@ $manifest = @(
     "Platform: $Platform",
     "",
     "Files:",
-    ($payload + $rootFiles + @("ARIBSplitter.ini") | Sort-Object | ForEach-Object { "  $_" })
+    ($payload + $rootFiles + @("ARIBSplitter.ini", $aribLicensePath) | Sort-Object | ForEach-Object { "  $_" })
 )
 $manifest | Set-Content -LiteralPath (Join-Path $packageDir "PACKAGE.txt") -Encoding ASCII
 

@@ -54,16 +54,16 @@ check_imports() (
 copy_libs() (
   # copy and process .dll/.pdb
   for file in lib*/*-lav-*.dll; do
-    file_basename=$(basename $file)
-    file_pdb=$(basename $file .dll).pdb
-    ${CV2PDB} -p${file_pdb} ${file} ../bin_${archdir}d/${file_basename}
-    cp ../bin_${archdir}d/${file_basename} ../bin_${archdir}/
-    cp ../bin_${archdir}d/${file_pdb} ../bin_${archdir}/
+    file_basename=$(basename "$file")
+    file_pdb=$(basename "$file" .dll).pdb
+    "${CV2PDB}" "-p${file_pdb}" "$file" "../bin_${archdir}d/${file_basename}" || exit 1
+    cp "../bin_${archdir}d/${file_basename}" "../bin_${archdir}/" || exit 1
+    cp "../bin_${archdir}d/${file_pdb}" "../bin_${archdir}/" || exit 1
   done
 
   # copy lib files
-  cp -u lib*/*.lib ../bin_${archdir}/lib
-  cp -u lib*/*.lib ../bin_${archdir}d/lib
+  cp -f lib*/*.lib "../bin_${archdir}/lib" || exit 1
+  cp -f lib*/*.lib "../bin_${archdir}d/lib" || exit 1
 )
 
 clean() (
