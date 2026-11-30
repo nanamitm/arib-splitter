@@ -39,7 +39,8 @@ and the Release x64 solution, then run these tests again.
   end-relative seeks. It checks exact byte positions beyond the downloaded prefix,
   invalid/overflowing seeks, and upstream time seeks with buffered data or EOF/error.
   A blocking reader exercises cancellation on stop, initialization, close and seek,
-  including resuming input reads during a seek while outputs remain flushed.
+  including resuming input reads during a seek while outputs remain flushed,
+  and that a canceled read leaves no AVIO error that would hide the real EOF.
   It runs the demux worker to verify seek failure propagation,
   position rollback, blocked packet delivery, retry, and recovery, and that an
   unseekable source reports the failure but keeps playing its previous segment. PCM tests check

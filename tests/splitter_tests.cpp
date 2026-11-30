@@ -241,7 +241,27 @@ static void inputSeekTests(CLAVSplitter &filter)
         BYTE byte = 0;
         check(avio_read(pb, &byte, 1) == 1 && byte == reader.data[6], "read the requested byte after download");
     }
-    puts("PASS: upstream time seek/reset, EOF/error reset, failed seek retention, progressive input byte positions");
+    {
+        // A read canceled by a flush must not leave a sticky AVIO error behind,
+        // or the real end of the input is reported as that error instead of EOF.
+        HRESULT hr = S_OK;
+        Reader reader;
+        InputPinTest pin(&filter, &reader, &hr);
+        AVIOContext *pb = nullptr;
+        check(pin.GetAVIOContext(&pb) == S_OK, "create canceled-read AVIO");
+        BYTE buffer[16] = {};
+        check(pin.BeginReadFlush() == S_OK, "begin input read flush");
+        check(avio_read(pb, buffer, 3) == AVERROR(EAGAIN), "read during flush is reported as a retryable cancel");
+        check(pin.EndReadFlush() == S_OK, "end input read flush");
+        check(avio_seek(pb, 0, SEEK_SET) == 0, "seek after canceled read");
+        check(avio_read(pb, buffer, sizeof(buffer)) == (int)reader.data.size() &&
+                  memcmp(buffer, reader.data.data(), reader.data.size()) == 0,
+              "input reads normally after a canceled read");
+        check(avio_read(pb, buffer, sizeof(buffer)) == AVERROR_EOF && !pb->error,
+              "end of input is still reported as EOF after a canceled read");
+    }
+    puts("PASS: upstream time seek/reset, EOF/error reset, failed seek retention, progressive input byte positions, "
+         "EOF after canceled read");
 }
 
 struct SeekDemuxer : CBaseDemuxer

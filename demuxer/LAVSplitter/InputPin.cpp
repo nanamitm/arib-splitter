@@ -148,8 +148,11 @@ int CLAVInputPin::Read(void *opaque, uint8_t *buf, int buf_size)
 {
     CLAVInputPin *pin = static_cast<CLAVInputPin *>(opaque);
     CAutoLock lock(pin);
+    // Report a canceled read as EAGAIN, not EINTR: AVIO keeps any other error in
+    // pb->error until the context is reset, and avio_read then returns it instead
+    // of AVERROR_EOF at the real end of the input. EAGAIN is cleared on the next fill.
     if (InterlockedCompareExchange(&pin->m_readFlushing, 0, 0))
-        return AVERROR(EINTR);
+        return AVERROR(EAGAIN);
 
     // The URL source doesn't properly signal EOF in all cases, so make sure no stale data is in the buffer
     if (pin->m_bURLSource)
@@ -159,7 +162,7 @@ int CLAVInputPin::Read(void *opaque, uint8_t *buf, int buf_size)
     if (FAILED(hr))
     {
         DbgLog((LOG_TRACE, 10, L"Read failed at pos: %I64d, hr: 0x%X", pin->m_llPos, hr));
-        return InterlockedCompareExchange(&pin->m_readFlushing, 0, 0) ? AVERROR(EINTR) : AVERROR_EOF;
+        return InterlockedCompareExchange(&pin->m_readFlushing, 0, 0) ? AVERROR(EAGAIN) : AVERROR_EOF;
     }
 
     // The URL source can return S_OK even on incomplete reads, so run the length logic by it at all times
