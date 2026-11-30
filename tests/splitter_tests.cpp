@@ -113,6 +113,7 @@ struct InputPinTest : CLAVInputPin
     int64_t seek(int64_t offset, int whence) { return Seek(this, offset, whence); }
     LONGLONG position() const { return m_llPos; }
     void control(IStreamSourceControl *control) { m_pStreamControl = control; }
+    void urlSource(bool url) { m_bURLSource = url; }
 };
 
 static void inputTests(CLAVSplitter &filter)
@@ -242,6 +243,31 @@ static void inputSeekTests(CLAVSplitter &filter)
         check(avio_read(pb, &byte, 1) == 1 && byte == reader.data[6], "read the requested byte after download");
     }
     {
+        // Opening a download still in progress must not wait for its tail, which
+        // FFmpeg only reads to estimate the duration. After opening, and for other
+        // sources, seeks keep the exact position.
+        HRESULT hr = S_OK;
+        Reader reader;
+        InputPinTest pin(&filter, &reader, &hr);
+        reader.availableOverride = 3;
+        pin.SetOpening(true);
+        check(pin.seek(6, SEEK_SET) == 6 && pin.position() == 6,
+              "non-URL input keeps the exact position while opening");
+        pin.urlSource(true);
+        check(pin.seek(2, SEEK_SET) == 2 && pin.position() == 2,
+              "URL input seeks exactly within the downloaded prefix while opening");
+        check(pin.seek(6, SEEK_SET) == 3 && pin.position() == 3,
+              "URL input reads the download edge instead of waiting for the tail while opening");
+        reader.availableOverride = -1; // Download complete.
+        check(pin.seek(6, SEEK_SET) == 6 && pin.position() == 6,
+              "completed URL download seeks exactly while opening");
+        reader.availableOverride = 3;
+        pin.SetOpening(false);
+        check(pin.seek(6, SEEK_SET) == 6 && pin.position() == 6,
+              "URL input keeps the exact position after opening");
+        pin.urlSource(false);
+    }
+    {
         // A read canceled by a flush must not leave a sticky AVIO error behind,
         // or the real end of the input is reported as that error instead of EOF.
         HRESULT hr = S_OK;
@@ -309,6 +335,8 @@ struct SplitterTest : CLAVSplitter
             wait();
     }
     void replaceInput(CLAVInputPin *pin) { delete m_pInput; m_pInput = pin; }
+    void startPosition(REFERENCE_TIME position) { m_rtNewStart = position; }
+    void eventSink(IMediaEventSink *sink) { m_pSink = sink; }
     void wait() { check(m_ePlaybackInit.Wait(5000), "demux worker finishes seek or startup"); }
     bool retained(REFERENCE_TIME start, REFERENCE_TIME stop, BOOL stopValid) const
     {
@@ -370,30 +398,49 @@ struct BlockingDemuxer : SeekDemuxer
     }
 };
 
+struct EventSink : IMediaEventSink
+{
+    std::atomic<int> errorAborts{0};
+    STDMETHODIMP QueryInterface(REFIID, void **) override { return E_NOINTERFACE; }
+    STDMETHODIMP_(ULONG) AddRef() override { return 1; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP Notify(long code, LONG_PTR, LONG_PTR) override
+    {
+        if (code == EC_ERRORABORT)
+            ++errorAborts;
+        return S_OK;
+    }
+};
+
 static void blockedInputTests()
 {
     // Cover ordinary playback, initialization before PlaybackInit is signaled,
-    // close, and seeking that needs to read again after canceling the old read.
-    for (int action : {0, 1, 2, 3, 4})
+    // close, seeking that needs to read again after canceling the old read, and
+    // a stop that cancels the seek a restart performs before playback resumes.
+    for (int action : {0, 1, 2, 3, 4, 5})
     {
         Reader reader;
         reader.blockNextRead = true;
+        EventSink events;
         {
             HRESULT hr = S_OK;
             SplitterTest filter(&hr);
+            filter.eventSink(&events);
             auto *pin = new InputPinTest(&filter, &reader, &hr);
             filter.replaceInput(pin);
             auto *demuxer = new BlockingDemuxer(&filter, pin, action == 1);
             if (action == 4)
                 demuxer->seekResult = E_ACCESSDENIED;
-            filter.start(demuxer, action != 1);
+            if (action == 5)
+                filter.startPosition(10000000); // Restart: the worker seeks before playing.
+            filter.start(demuxer, action != 1 && action != 5);
             check(reader.readEntered.Wait(2000), "worker enters blocking SyncRead");
             CAMEvent done{TRUE};
             HRESULT result = E_FAIL;
             std::thread caller([&] {
                 if (action == 2)
                     result = filter.Close();
-                else if (action >= 3)
+                else if (action == 3 || action == 4)
                 {
                     LONGLONG position = 10000000;
                     result = filter.SetPositions(&position, AM_SEEKING_AbsolutePositioning,
@@ -411,16 +458,22 @@ static void blockedInputTests()
                   "stop/close/seek cancels input without an external release and reports the operation result");
             check(reader.flushBegins == 1 && reader.flushEnds == 1 && !reader.flushing,
                   "canceled input is flushed and resumed exactly once");
-            if (action >= 3)
+            if (action == 3 || action == 4)
             {
                 filter.wait();
                 check(demuxer->seekRead == 1, "seek can read upstream input before output flush ends");
             }
+            if (action == 5)
+                check(demuxer->seekRead < 0, "stop cancels the restart seek's blocked read");
         }
+        // The worker has exited with the filter, so every notification is in.
+        check(events.errorAborts == (action == 4 ? 1 : 0),
+              "only a real seek failure aborts playback; a stop canceling the restart seek does not");
         check(reader.flushBegins == reader.flushEnds && !reader.flushing,
               "teardown leaves the upstream reader out of flushing state");
     }
-    puts("PASS: blocking input cancellation on stop, startup stop, close and seek; read resumes during seek");
+    puts("PASS: blocking input cancellation on stop, startup stop, close, seek and restart seek; "
+         "read resumes during seek; no error abort for a stop");
 }
 
 static void seekTests()

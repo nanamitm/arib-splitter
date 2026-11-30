@@ -40,7 +40,10 @@ and the Release x64 solution, then run these tests again.
   invalid/overflowing seeks, and upstream time seeks with buffered data or EOF/error.
   A blocking reader exercises cancellation on stop, initialization, close and seek,
   including resuming input reads during a seek while outputs remain flushed,
-  and that a canceled read leaves no AVIO error that would hide the real EOF.
+  that a canceled read leaves no AVIO error that would hide the real EOF, and
+  that a stop canceling a restart seek is not reported as a playback error.
+  While opening, a URL download in progress reads from its downloaded edge instead
+  of waiting for the tail that FFmpeg probes for the duration.
   It runs the demux worker to verify seek failure propagation,
   position rollback, blocked packet delivery, retry, and recovery, and that an
   unseekable source reports the failure but keeps playing its previous segment. PCM tests check

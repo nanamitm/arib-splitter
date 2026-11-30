@@ -557,7 +557,10 @@ STDMETHODIMP CLAVSplitter::CompleteInputConnection()
     }
 
     CLAVFDemuxer *pDemux = new CLAVFDemuxer(this, this);
-    if (FAILED(hr = pDemux->OpenInputStream(pContext, pszFileName, format, FALSE, bFileInput)))
+    m_pInput->SetOpening(true);
+    hr = pDemux->OpenInputStream(pContext, pszFileName, format, FALSE, bFileInput);
+    m_pInput->SetOpening(false);
+    if (FAILED(hr))
     {
         SAFE_DELETE(pDemux);
         return hr;
@@ -827,6 +830,10 @@ DWORD CLAVSplitter::ThreadProc()
 
         if (FAILED(seekResult) && m_pDemuxer->IsSeekable())
         {
+            // A seek command resumes input reads before seeking, so input that is
+            // still canceled here was canceled by a stop or close, typically while
+            // restarting. That failure is not a playback error to report.
+            const bool canceled = m_pInput && m_pInput->IsReadFlushing();
             if (cmd != (DWORD)-1)
                 Reply(seekResult);
             m_eEndFlush.Wait();
@@ -834,7 +841,8 @@ DWORD CLAVSplitter::ThreadProc()
             // The demuxer may have moved while attempting the failed seek.
             // Do not label those packets with the requested segment. Wait for
             // a new seek or exit, and tell the graph that playback cannot resume.
-            NotifyEvent(EC_ERRORABORT, seekResult, 0);
+            if (!canceled)
+                NotifyEvent(EC_ERRORABORT, seekResult, 0);
             continue;
         }
 

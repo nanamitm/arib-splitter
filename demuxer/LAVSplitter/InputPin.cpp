@@ -234,7 +234,23 @@ int64_t CLAVInputPin::Seek(void *opaque, int64_t offset, int whence)
 
     // available is the downloaded prefix, not the addressable length. Preserve
     // the exact position; SyncRead may wait until those bytes become available.
-    pin->m_llPos = base + offset;
+    LONGLONG target = base + offset;
+    if (pin->m_bURLSource && pin->m_bOpening)
+    {
+        // While opening, FFmpeg seeks near the end of the file only to estimate the
+        // duration. On a download still in progress, waiting there would hold up
+        // opening until the whole file arrives. Read from the end of the downloaded
+        // prefix instead, as before. FFmpeg seeks back by absolute position when
+        // the estimate is done, which makes both positions agree again.
+        LONGLONG total = 0, available = 0;
+        if (SUCCEEDED(pin->m_pAsyncReader->Length(&total, &available)) && available >= 0 && available < total &&
+            target > available)
+        {
+            DbgLog((LOG_TRACE, 10, L"Seek to %I64d beyond download (%I64d) while opening", target, available));
+            target = available;
+        }
+    }
+    pin->m_llPos = target;
     return pin->m_llPos;
 }
 
