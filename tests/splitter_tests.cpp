@@ -5,6 +5,7 @@
 #include "LAVSplitter.h"
 #include "InputPin.h"
 #include "OutputPin.h"
+#include "PacketAllocator.h"
 #include "moreuuids.h"
 #include "IGraphRebuildDelegate.h"
 #include "IMediaSideDataFFmpeg.h"
@@ -570,6 +571,21 @@ struct ParserPinTest : CLAVOutputPin
     }
     Packet *pop() { return m_queue.Get(); }
     size_t queued() { return m_queue.Size(); }
+    size_t queueBytes() { return m_queue.DataSize(); }
+    void attachAllocator(IMemAllocator *allocator)
+    {
+        m_pAllocator = allocator;
+        allocator->AddRef();
+        m_bPacketAllocator = TRUE;
+    }
+    void detachAllocator()
+    {
+        m_pAllocator->Decommit();
+        m_pAllocator->Release();
+        m_pAllocator = nullptr;
+    }
+    void startOutput() { check(CAMThread::Create(), "start output worker"); }
+    void stopOutput() { CAMThread::CallWorker(CMD_EXIT); CAMThread::Close(); }
 };
 
 static void h264EOFTests(CLAVSplitter &filter)
@@ -657,6 +673,180 @@ static Packet *planarPacket(int &live, const std::vector<int16_t> &samples)
     packet->rtStart = 1000000;
     packet->rtStop = 2000000;
     return packet;
+}
+
+static Packet *bytePacket(int &live, const std::vector<BYTE> &bytes)
+{
+    AVPacket source = {};
+    source.size = static_cast<int>(bytes.size());
+    source.data = static_cast<uint8_t *>(av_mallocz(source.size + AV_INPUT_BUFFER_PADDING_SIZE));
+    check(source.data != nullptr, "allocate byte packet");
+    if (!bytes.empty())
+        memcpy(source.data, bytes.data(), bytes.size());
+    source.buf = av_buffer_create(source.data, source.size, freePCM, &live, 0);
+    check(source.buf != nullptr, "reference byte packet");
+    ++live;
+    auto *packet = new Packet();
+    const int result = packet->SetPacket(&source);
+    av_packet_unref(&source);
+    check(result == 0, "copy byte packet reference");
+    packet->StreamId = 42;
+    packet->rtStart = 1000000;
+    packet->rtStop = 2000000;
+    packet->bDiscontinuity = packet->bSyncPoint = TRUE;
+    return packet;
+}
+
+static void audioHeaderTests(CLAVSplitter &filter)
+{
+    Packet empty;
+    check(empty.RemoveHead(0) == 0 && empty.RemoveHead(1) < 0 && empty.GetDataSize() == 0,
+          "empty packet head removal is bounded");
+    Packet bounded;
+    const BYTE data[] = {1, 2, 3};
+    check(bounded.SetData(data, sizeof(data)) == 0, "allocate bounded packet");
+    BYTE *original = bounded.GetData();
+    check(bounded.RemoveHead(-1) < 0 && bounded.RemoveHead(4) < 0 &&
+              bounded.GetData() == original && bounded.GetDataSize() == 3,
+          "invalid head removal preserves pointer and length");
+    check(bounded.RemoveHead(3) == 0 && bounded.GetDataSize() == 0 && bounded.RemoveHead(1) < 0,
+          "exact head removal cannot underflow");
+
+    for (int format = 0; format < 4; ++format)
+    {
+        const GUID subtype = format < 2 ? MEDIASUBTYPE_AAC :
+                             format == 2 ? MEDIASUBTYPE_HDMV_LPCM_AUDIO : MEDIASUBTYPE_DVD_LPCM_AUDIO;
+        const int header = format == 0 ? 7 : format == 1 ? 9 : format == 2 ? 4 : 3;
+        CMediaType mt;
+        mt.SetType(&MEDIATYPE_Audio);
+        mt.SetSubtype(&subtype);
+        std::deque<CMediaType> types{mt};
+        HRESULT hr = S_OK;
+        ParserPinTest pin(&filter, types, &hr);
+        CStreamParser parser(&pin, "mpegts");
+        int live = 0;
+        for (int size = 0; size <= header + 3; ++size)
+        {
+            std::vector<BYTE> bytes(size, 0x22);
+            if (format < 2 && size > 0)
+                bytes[0] = 0xff;
+            if (format < 2 && size > 1)
+                bytes[1] = format == 0 ? 0xf1 : 0xf0;
+            parser.Parse(subtype, bytePacket(live, bytes));
+            // One byte cannot identify ADTS; retain it as raw AAC without any
+            // header access. Recognizable but truncated ADTS must be discarded.
+            const bool raw = format < 2 && size == 1;
+            if (!raw && size <= header)
+                check(pin.queued() == 0 && pin.queueBytes() == 0 && live == 0,
+                      "incomplete/header-only audio is dropped and its reference released");
+            else
+            {
+                const int payloadSize = raw ? size : size - header;
+                check(pin.queueBytes() == static_cast<size_t>(payloadSize), "audio queue byte count stays bounded");
+                std::unique_ptr<Packet> packet(pin.pop());
+                check(packet && packet->GetDataSize() == payloadSize &&
+                          memcmp(packet->GetData(), bytes.data() + (raw ? 0 : header), payloadSize) == 0,
+                      "valid audio retains exactly its payload");
+                check(packet->StreamId == 42 && packet->rtStart == 1000000 && packet->rtStop == 2000000 &&
+                          packet->bDiscontinuity && packet->bSyncPoint,
+                      "audio metadata survives header removal");
+                packet.reset();
+                check(live == 0 && pin.queueBytes() == 0, "audio output reference is released once");
+            }
+        }
+    }
+
+    AVCodecParserContext *aac = av_parser_init(AV_CODEC_ID_AAC);
+    AVCodecContext *codec = avcodec_alloc_context3(nullptr);
+    check(aac && codec, "create real FFmpeg AAC parser");
+    codec->codec_id = AV_CODEC_ID_AAC;
+    BYTE truncated[7 + AV_INPUT_BUFFER_PADDING_SIZE] = {0xff, 0xf0, 0x50, 0x80, 0x02, 0x9f, 0xfc};
+    BYTE *out = nullptr;
+    int size = 0;
+    av_parser_parse2(aac, codec, &out, &size, truncated, 7, 0, 0, 0);
+    av_parser_parse2(aac, codec, &out, &size, nullptr, 0, AV_NOPTS_VALUE, AV_NOPTS_VALUE, -1);
+    check(size == 7, "FFmpeg EOF emits the incomplete CRC-protected header");
+    {
+        CMediaType mt;
+        mt.SetType(&MEDIATYPE_Audio);
+        mt.SetSubtype(&MEDIASUBTYPE_AAC);
+        std::deque<CMediaType> types{mt};
+        HRESULT hr = S_OK;
+        ParserPinTest pin(&filter, types, &hr);
+        CStreamParser parser(&pin, "mpegts");
+        int live = 0;
+        parser.Parse(MEDIASUBTYPE_AAC, bytePacket(live, std::vector<BYTE>(out, out + size)));
+        check(pin.queued() == 0 && pin.queueBytes() == 0 && live == 0,
+              "FFmpeg's truncated EOF packet never reaches the delivery queue");
+    }
+    av_parser_close(aac);
+    avcodec_free_context(&codec);
+    puts("PASS: bounded packet head removal, AAC CRC/non-CRC and LPCM headers, real FFmpeg EOF, buffer ownership");
+}
+
+struct DeliveryAllocator : CPacketAllocator
+{
+    CAMEvent bufferObtained{TRUE};
+    explicit DeliveryAllocator(HRESULT *hr) : CPacketAllocator(NAME("delivery test allocator"), nullptr, hr) {}
+    STDMETHODIMP GetBuffer(IMediaSample **sample, REFERENCE_TIME *start, REFERENCE_TIME *end, DWORD flags) override
+    {
+        const HRESULT hr = CPacketAllocator::GetBuffer(sample, start, end, flags);
+        bufferObtained.Set();
+        return hr;
+    }
+};
+
+static void mediaTypeStopTests(CLAVSplitter &filter)
+{
+    for (int iteration = 0; iteration < 10; ++iteration)
+    {
+        CMediaType initial;
+        initial.SetType(&MEDIATYPE_Audio);
+        initial.SetSubtype(&MEDIASUBTYPE_AAC);
+        CMediaType changed = initial;
+        changed.SetSubtype(&MEDIASUBTYPE_PCM);
+        changed.SetFormatType(&FORMAT_WaveFormatEx);
+        auto *wf = reinterpret_cast<WAVEFORMATEX *>(changed.AllocFormatBuffer(sizeof(WAVEFORMATEX)));
+        *wf = {};
+        wf->nChannels = 2;
+        wf->nSamplesPerSec = 48000;
+        std::deque<CMediaType> types{initial};
+        HRESULT hr = S_OK;
+        ParserPinTest pin(&filter, types, &hr);
+        auto *allocator = new DeliveryAllocator(&hr);
+        allocator->AddRef();
+        ALLOCATOR_PROPERTIES request = {1, 256, 1, 0}, actual = {};
+        check(allocator->SetProperties(&request, &actual) == S_OK && allocator->Commit() == S_OK,
+              "commit delivery test allocator");
+        pin.attachAllocator(allocator);
+        pin.startOutput();
+        int live = 0;
+        filter.Lock();
+        Packet *packet = bytePacket(live, {1, 2, 3, 4});
+        packet->pmt = CreateMediaType(&changed);
+        pin.QueueFromParser(packet);
+        const bool gotBuffer = allocator->bufferObtained.Wait(2000);
+        pin.DeliverBeginFlush();
+        pin.DeliverEndFlush();
+        CAMEvent stopped{TRUE};
+        std::thread stopper([&] { pin.stopOutput(); stopped.Set(); });
+        const bool stoppedWhileLocked = stopped.Wait(2000);
+        // Unwind even if the regression reappears, instead of hanging the suite.
+        filter.Unlock();
+        stopper.join();
+        const CMediaType snapshot = pin.GetActiveMediaType();
+        CMediaType enumerated;
+        const bool metadataUpdated = pin.GetMediaType(0, &enumerated) == S_OK && enumerated == changed &&
+                                     snapshot == changed && pin.CheckMediaType(&changed) == S_OK;
+        pin.SetMediaType(&initial);
+        const bool snapshotOwned = snapshot == changed;
+        pin.detachAllocator();
+        allocator->Release();
+        check(gotBuffer && stoppedWhileLocked, "format-changing delivery exits while the filter lock is held");
+        check(metadataUpdated && snapshotOwned, "dynamic media type is published and snapshots own their format data");
+        check(live == 0, "stopping format-changing delivery releases the packet sample");
+    }
+    puts("PASS: format-changing delivery/flush/stop under the filter lock, media type snapshots and packet ownership");
 }
 
 static void pcmTests(CLAVSplitter &filter)
@@ -839,6 +1029,8 @@ int main()
         blockedInputTests();
         seekTests();
         unseekableSeekTests();
+        audioHeaderTests(filter);
+        mediaTypeStopTests(filter);
         pcmTests(filter);
         h264EOFTests(filter);
         timestampDiscontinuityTests();

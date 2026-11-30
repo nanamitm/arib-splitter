@@ -50,6 +50,7 @@ CLAVOutputPin::~CLAVOutputPin()
 
 void CLAVOutputPin::SetQueueSizes()
 {
+    CAutoLock lock(&m_csMT);
     size_t factor = 1;
 
     // Normalize common audio codecs to reach a base line of 20ms
@@ -180,11 +181,12 @@ HRESULT CLAVOutputPin::DecideBufferSize(IMemAllocator *pAlloc, ALLOCATOR_PROPERT
 
     HRESULT hr = S_OK;
 
+    const CMediaType mt = GetActiveMediaType();
     pProperties->cBuffers = max(pProperties->cBuffers, (m_bPacketAllocator ? 20 : m_nBuffers));
-    pProperties->cbBuffer = max(max(m_mt.lSampleSize, 256000), (ULONG)pProperties->cbBuffer);
+    pProperties->cbBuffer = max(max(mt.lSampleSize, 256000), (ULONG)pProperties->cbBuffer);
 
     // Vorbis requires at least 2 buffers
-    if (m_mt.subtype == MEDIASUBTYPE_Vorbis && m_mt.formattype == FORMAT_VorbisFormat)
+    if (mt.subtype == MEDIASUBTYPE_Vorbis && mt.formattype == FORMAT_VorbisFormat)
     {
         pProperties->cBuffers = max(pProperties->cBuffers, 2);
     }
@@ -202,6 +204,7 @@ HRESULT CLAVOutputPin::DecideBufferSize(IMemAllocator *pAlloc, ALLOCATOR_PROPERT
 
 HRESULT CLAVOutputPin::CheckMediaType(const CMediaType *pmt)
 {
+    CAutoLock lock(&m_csMT);
     for (auto it = m_mts.begin(); it != m_mts.end(); ++it)
     {
         if (*pmt == *it)
@@ -215,7 +218,7 @@ HRESULT CLAVOutputPin::GetMediaType(int iPosition, CMediaType *pmt)
 {
     DbgLog((LOG_TRACE, 10, L"CLAVOutputPin::GetMediaType(): %s, position: %d",
             CBaseDemuxer::CStreamList::ToStringW(m_pinType), iPosition));
-    CAutoLock cAutoLock(m_pLock);
+    CAutoLock cAutoLock(&m_csMT);
 
     if (iPosition < 0)
         return E_INVALIDARG;
@@ -225,6 +228,20 @@ HRESULT CLAVOutputPin::GetMediaType(int iPosition, CMediaType *pmt)
     *pmt = m_mts[iPosition];
 
     return S_OK;
+}
+
+HRESULT CLAVOutputPin::SetMediaType(const CMediaType *pmt)
+{
+    CAutoLock lock(&m_csMT);
+    return __super::SetMediaType(pmt);
+}
+
+STDMETHODIMP CLAVOutputPin::ConnectionMediaType(AM_MEDIA_TYPE *pmt)
+{
+    // Match Connect's order: filter, then media type. Delivery only takes the latter.
+    CAutoLock filterLock(m_pLock);
+    CAutoLock mediaLock(&m_csMT);
+    return __super::ConnectionMediaType(pmt);
 }
 
 HRESULT CLAVOutputPin::Active()
@@ -279,7 +296,8 @@ STDMETHODIMP CLAVOutputPin::Connect(IPin *pReceivePin, const AM_MEDIA_TYPE *pmt)
 
 HRESULT CLAVOutputPin::CompleteConnect(IPin *pReceivePin)
 {
-    m_StreamMT = m_mt;
+    CMediaType mt = GetActiveMediaType();
+    SetStreamMediaType(&mt);
     return __super::CompleteConnect(pReceivePin);
 }
 
@@ -380,6 +398,7 @@ HRESULT CLAVOutputPin::QueuePacket(Packet *pPacket)
         return m_hrDeliver;
     }
 
+    GUID subtype;
     {
         CAutoLock lock(&m_csMT);
         if (m_newMT && pPacket)
@@ -389,15 +408,17 @@ HRESULT CLAVOutputPin::QueuePacket(Packet *pPacket)
             SetStreamMediaType(m_newMT);
             SAFE_DELETE(m_newMT);
         }
+        subtype = m_StreamMT.subtype;
     }
 
-    m_Parser.Parse(m_StreamMT.subtype, pPacket);
+    m_Parser.Parse(subtype, pPacket);
 
     return m_hrDeliver;
 }
 
 bool CLAVOutputPin::IsDiscontinuous()
 {
+    CAutoLock lock(&m_csMT);
     return m_mt.majortype == MEDIATYPE_Text || m_mt.majortype == MEDIATYPE_ScriptCommand ||
            m_mt.majortype == MEDIATYPE_Subtitle || m_mt.subtype == MEDIASUBTYPE_DVD_SUBPICTURE ||
            m_mt.subtype == MEDIASUBTYPE_CVD_SUBPICTURE || m_mt.subtype == MEDIASUBTYPE_SVCD_SUBPICTURE;
@@ -480,6 +501,17 @@ DWORD CLAVOutputPin::ThreadProc()
     return 0;
 }
 
+HRESULT CLAVOutputPin::QueueFromParser(Packet *pPacket)
+{
+    if (pPacket && pPacket->GetDataSize() < 0)
+    {
+        delete pPacket;
+        return E_INVALIDARG;
+    }
+    m_queue.Queue(pPacket);
+    return S_OK;
+}
+
 HRESULT CLAVOutputPin::DeliverPacket(Packet *pPacket)
 {
     HRESULT hr = S_OK;
@@ -488,7 +520,7 @@ HRESULT CLAVOutputPin::DeliverPacket(Packet *pPacket)
 
     long nBytes = (long)pPacket->GetDataSize();
 
-    if (nBytes == 0)
+    if (nBytes <= 0)
     {
         goto done;
     }
@@ -540,7 +572,7 @@ HRESULT CLAVOutputPin::DeliverPacket(Packet *pPacket)
         pSample->SetMediaType(pPacket->pmt);
         pPacket->bDiscontinuity = true;
 
-        CAutoLock cAutoLock(m_pLock);
+        CAutoLock cAutoLock(&m_csMT);
         CMediaType pmt = *(pPacket->pmt);
         m_mts.clear();
         m_mts.push_back(pmt);
