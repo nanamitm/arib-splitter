@@ -45,6 +45,8 @@ struct Feed
     std::vector<Sample> samples;
     size_t next = 0;
     int live = 0;
+    size_t againAt = SIZE_MAX;
+    bool againSent = false;
 };
 static void freePacket(void *opaque, uint8_t *data)
 {
@@ -71,6 +73,11 @@ static int readHeader(AVFormatContext *ctx)
 static int readPacket(AVFormatContext *ctx, AVPacket *pkt)
 {
     auto *feed = static_cast<Feed *>(ctx->opaque);
+    if (feed->next == feed->againAt && !feed->againSent)
+    {
+        feed->againSent = true;
+        return AVERROR(EAGAIN);
+    }
     if (feed->next == feed->samples.size())
         return AVERROR_EOF;
     const auto &s = feed->samples[feed->next++];
@@ -108,6 +115,9 @@ struct AribDemuxerTest : CLAVFDemuxer
         m_avFormat->streams[0]->codecpar->profile = profile;
         m_dActiveStreams[subpic] = 0;
         m_dActiveStreams[audio] = 1;
+        // The deterministic reader never blocks; exercise file-style look-ahead
+        // without adding real I/O to the synthetic input format.
+        m_aribReadAheadEnabled = true;
     }
     // Takes over a context opened with FFmpeg's own mpegts demuxer.
     AribDemuxerTest(CCritSec *lock, ILAVFSettingsInternal *settings, AVFormatContext *ts)
@@ -121,6 +131,9 @@ struct AribDemuxerTest : CLAVFDemuxer
     const stream &audioStream(size_t i) const { return m_streams[audio].at(i); }
     size_t audioCount() const { return m_streams[audio].size(); }
     void unknownDuration() { m_avFormat->duration = AV_NOPTS_VALUE; }
+    void duration(int64_t us) { m_avFormat->duration = us; }
+    void readAhead(bool enabled) { m_aribReadAheadEnabled = enabled; }
+    size_t bufferedPackets() const { return m_aribReadAhead.size(); }
     void clearPending() { FlushAribPendingPackets(); }
     void delayPending(REFERENCE_TIME delay)
     {
@@ -241,7 +254,7 @@ static void timelineTests(ILAVFSettingsInternal *settings)
     {
         Demuxer d(&lock, settings, leading);
         auto events = drain(d, leading);
-        check(events.size() > 1 && events.front().readAt < 41 + 1 + 490,
+        check(events.size() > 1 && events.front().stop < 98000000,
               "caption intervals delivered before the clear while A/V leads it");
         std::map<std::string, REFERENCE_TIME> ends;
         for (const auto &e : events)
@@ -430,8 +443,8 @@ static void timelineTests(ILAVFSettingsInternal *settings)
             check(d.GetNextPacket(&p) == S_FALSE && !p, "sparse caption starts pending");
             d.delayPending(delay);
             const auto events = drain(d, sparse);
-            check(!events.empty() && events.front().readAt <= 266,
-                  "sparse caption delivered within the commit guard plus one interval of A/V");
+            check(!events.empty() && events.front().readAt <= 516,
+                  "sparse caption uses at most one bounded look-ahead window before delivery");
             std::map<std::string, REFERENCE_TIME> ends;
             std::set<std::string> readOrders;
             for (const auto &e : events)
@@ -465,6 +478,101 @@ static void timelineTests(ILAVFSettingsInternal *settings)
         check(shifted.live == 0, "offset packet ownership");
     }
     puts("PASS: A/V-driven intervals, clear, EOF (known/unknown duration), explicit wait, flush, packet ownership");
+}
+
+static void reorderedTimelineTests(ILAVFSettingsInternal *settings)
+{
+    CCritSec lock;
+    for (bool replace : {false, true})
+    {
+        for (REFERENCE_TIME delay : {-2000000LL, 0LL, 5000000LL})
+        {
+            Feed feed;
+            feed.samples.push_back({0, 0, textPES()});
+            for (int ms = 0; ms <= 6200; ms += 20)
+                feed.samples.push_back({1, ms, {0, 0, 0, 0}});
+            feed.samples.push_back({0, 4800, replace ? pes({0x0c, 0x0e, 0x42}) : pes({0x0c})});
+            for (int ms = 6220; ms <= 7000; ms += 20)
+                feed.samples.push_back({1, ms, {0, 0, 0, 0}});
+            {
+                Demuxer d(&lock, settings, feed);
+                Packet *p = nullptr;
+                check(d.GetNextPacket(&p) == S_FALSE && !p, "caption pending before changing mux lead");
+                d.delayPending(delay);
+                auto events = drain(d, feed);
+                bool oldSeen = false;
+                for (const auto &e : events)
+                {
+                    if (e.start == delay)
+                    {
+                        check(e.stop == 48000000, "growing mux lead never commits past clear/replacement");
+                        // The test shifts only the old caption; the new event is unshifted.
+                        oldSeen = true;
+                    }
+                }
+                check(oldSeen && d.pendingEmpty(), "delayed clear/replacement drains old caption");
+            }
+            check(feed.live == 0, "growing mux lead releases all prefetched packet references");
+        }
+    }
+
+    for (bool explicitStop : {false, true})
+    {
+        Feed feed;
+        for (int ms = 20000; ms <= 23000; ms += 20)
+            feed.samples.push_back({1, ms, {0, 0, 0, 0}});
+        feed.samples.push_back({0, 1000, explicitStop ? pes({0x0c, 0x0e, 0x41, 0x9d, 0x20, 0x43}) : textPES()});
+        for (int ms = 0; ms <= 2000; ms += 20)
+            feed.samples.push_back({1, ms, {0, 0, 0, 0}});
+        {
+            Demuxer d(&lock, settings, feed);
+            d.duration(30000000);
+            const auto events = drain(d, feed);
+            check(!events.empty(), "subtitle preceding A/V clock reset is retained");
+            for (const auto &e : events)
+                check(e.start == 10000000 && e.stop == (explicitStop ? 13000000 : 20200000),
+                      "subtitle preceding clock reset ends on its own timeline");
+            check(d.pendingEmpty(), "clock reset drains all caption regions at EOF");
+        }
+        check(feed.live == 0, "clock reset releases packet references");
+    }
+    for (bool forward : {false, true})
+    {
+        const int oldBase = forward ? 0 : 20000;
+        const int newBase = forward ? 20000 : 0;
+        Feed feed;
+        for (int ms = oldBase; ms <= oldBase + 1000; ms += 20)
+            feed.samples.push_back({1, ms, {0, 0, 0, 0}});
+        feed.samples.push_back({0, oldBase + 1000, textPES()});
+        for (int ms = oldBase + 1020; ms <= oldBase + 3000; ms += 20)
+            feed.samples.push_back({1, ms, {0, 0, 0, 0}});
+        feed.samples.push_back({0, newBase + 1000, pes({0x0c, 0x0e, 0x42})});
+        for (int ms = newBase; ms <= newBase + 2000; ms += 20)
+            feed.samples.push_back({1, ms, {0, 0, 0, 0}});
+        {
+            Demuxer d(&lock, settings, feed);
+            d.duration(30000000);
+            const auto events = drain(d, feed);
+            bool oldSeen = false, newSeen = false;
+            for (const auto &e : events)
+            {
+                if (e.start == (oldBase + 1000) * 10000LL)
+                {
+                    check(e.stop == (oldBase + 3020) * 10000LL, "replacement ends old caption on old clock");
+                    oldSeen = true;
+                }
+                else
+                {
+                    check(e.start == (newBase + 1000) * 10000LL && e.stop == (newBase + 2020) * 10000LL,
+                          "replacement retains new caption on new clock");
+                    newSeen = true;
+                }
+            }
+            check(oldSeen && newSeen, "both captions survive a replacement across the clock boundary");
+        }
+        check(feed.live == 0, "replacement across clock boundary releases input buffers");
+    }
+    puts("PASS: growing caption mux lead, clear/replacement, subtitle preceding A/V clock reset");
 }
 static void profileTests(ILAVFSettingsInternal *settings)
 {
@@ -551,6 +659,101 @@ static void glyphRunTests(ILAVFSettingsInternal *settings)
 static int seekStub(AVFormatContext *, int, int64_t, int)
 {
     return 0;
+}
+
+static void readAheadTests(ILAVFSettingsInternal *settings)
+{
+    CCritSec lock;
+    for (int action : {0, 1, 2, 3, 4})
+    {
+        Feed feed;
+        feed.samples.push_back({0, 0, textPES()});
+        const int endMs = action == 1 ? 8000 : 12000;
+        for (int ms = 0; ms <= endMs; ms += 20)
+            feed.samples.push_back({1, ms, {0, 0, 0, 0}});
+        if (action == 4)
+            feed.againAt = 400; // EAGAIN encountered by look-ahead, before EOF.
+        {
+            Demuxer d(&lock, settings, feed);
+            if (action == 3)
+                d.readAhead(false); // Live sources must not prefetch.
+            int audioPackets = 0;
+            bool captionSeen = false;
+            for (int i = 0; i < 1000 && !captionSeen; ++i)
+            {
+                Packet *p = nullptr;
+                const HRESULT hr = d.GetNextPacket(&p);
+                check(SUCCEEDED(hr), "read input before first caption interval");
+                if (p)
+                {
+                    if (p->StreamId == 1)
+                    {
+                        check(p->rtStart == audioPackets * 200000LL, "audio order before prefetch");
+                        ++audioPackets;
+                    }
+                    else
+                        captionSeen = true;
+                    delete p;
+                }
+            }
+            check(captionSeen, "indefinite caption is committed without another PES");
+            if (action == 3)
+                check(d.bufferedPackets() == 0 && feed.next < 300, "live mode does not read ahead");
+            else
+                check(d.bufferedPackets() > 0 && feed.next <= 517, "file prefetch has a bounded horizon");
+            if (action == 1)
+            {
+                format.read_seek = seekStub;
+                const HRESULT hr = d.SeekByte(0, AVSEEK_FLAG_ANY);
+                format.read_seek = nullptr;
+                check(hr == S_OK, "successful seek after prefetch");
+                check(d.bufferedPackets() == 0 && d.pendingEmpty() && feed.live == 0,
+                      "seek drops prefetched packets, pending regions and queued A/V");
+                feed.samples.push_back({1, 0, {0, 0, 0, 0}});
+                Packet *p = nullptr;
+                check(d.GetNextPacket(&p) == S_OK && p && p->StreamId == 1 && p->rtStart == 0,
+                      "seek discards cached EOF and reads the new position");
+                delete p;
+            }
+            else if (action != 2)
+            {
+                check(SUCCEEDED(d.SetActiveStream(CBaseDemuxer::subpic, NO_SUBTITLE_PID)), "disable subtitle selection");
+                for (int i = 0; i < 1000; ++i)
+                {
+                    Packet *p = nullptr;
+                    const HRESULT hr = d.GetNextPacket(&p);
+                    if (FAILED(hr))
+                        break;
+                    if (p)
+                    {
+                        check(p->StreamId == 1, "selection change drops old subtitle regions");
+                        check(p->rtStart == audioPackets * 200000LL, "selection change preserves input packet order");
+                        ++audioPackets;
+                        delete p;
+                    }
+                }
+                check(audioPackets == 601, "selection change preserves every queued and prefetched A/V packet");
+            }
+            // action 2 destroys the demuxer with a nonempty raw-packet queue.
+        }
+        check(feed.live == 0, "prefetch/seek/selection/destruction releases every input buffer");
+    }
+    Feed untimed;
+    untimed.samples.push_back({0, 0, textPES()});
+    untimed.samples.push_back({1, 5280, {0, 0, 0, 0}});
+    for (int i = 0; i < 5000; ++i)
+        untimed.samples.push_back({1, kNoPts, {0, 0, 0, 0}});
+    {
+        Demuxer d(&lock, settings, untimed);
+        Packet *p = nullptr;
+        check(d.GetNextPacket(&p) == S_FALSE && !p, "pending caption before untimed A/V");
+        check(d.GetNextPacket(&p) == S_OK && p, "packet budget permits progress with no look-ahead timestamps");
+        delete p;
+        check(untimed.next <= 4098 && untimed.next < untimed.samples.size(),
+              "packet budget bounds prefetch when the media clock does not advance");
+    }
+    check(untimed.live == 0, "untimed look-ahead releases every retained buffer");
+    puts("PASS: bounded look-ahead, input order, selection change, seek/EOF, EAGAIN, destruction, live input bypass");
 }
 // The test format has no I/O context, like RTSP. Whether a failed seek leaves
 // playback running depends on the demuxer's own seek and a known duration.
@@ -846,6 +1049,8 @@ int wmain(int argc, wchar_t **argv)
               "settings interface");
         settings->SetRuntimeConfig(TRUE);
         timelineTests(settings);
+        reorderedTimelineTests(settings);
+        readAheadTests(settings);
         profileTests(settings);
         glyphRunTests(settings);
         seekableTests(settings);

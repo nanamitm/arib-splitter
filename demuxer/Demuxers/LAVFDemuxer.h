@@ -207,9 +207,12 @@ class CLAVFDemuxer
 
     void CleanupAribDecoders();
     void DropAribPendingCaption();
-    void FlushAribPendingPackets();
+    void FlushAribPendingPackets(bool keepAV = false);
     Packet *ResendAribPendingCaption(int pendingKey, REFERENCE_TIME now);
-    void DrainAribPendingCaptions(REFERENCE_TIME endTime);
+    void DrainAribPendingCaptions(REFERENCE_TIME endTime, REFERENCE_TIME nextAVTime = Packet::INVALID_TIME);
+    int ReadFrame(AVPacket *packet);
+    void FlushAribReadAhead();
+    REFERENCE_TIME AribCommitTime(int pendingKey, REFERENCE_TIME now);
     aribcc_decoder_t *GetOrCreateAribDecoder(int streamIndex, bool superimpose);
     bool IsLateAribPlaceholderSelected() const;
     bool IsLateAribSubtitleActive(int streamIndex) const;
@@ -281,8 +284,16 @@ class CLAVFDemuxer
     std::map<int, REFERENCE_TIME> m_aribPendingDelay;
     std::set<int> m_aribPendingExplicit;
     REFERENCE_TIME m_aribLatestAVTime = 0;
+    bool m_aribAVDiscontinuity = false;
     // Largest amount the A/V read position has led a caption PES, per pending key.
     std::map<int, REFERENCE_TIME> m_aribCaptionLead;
+
+    // Raw packets inspected before committing ASS intervals. Keep input order,
+    // including across subtitle selection changes; only a successful seek drops them.
+    std::deque<AVPacket *> m_aribReadAhead;
+    bool m_aribReadAheadEnabled = false;
+    size_t m_aribReadAheadBytes = 0;
+    int m_aribReadAheadResult = 0;
 
     // Extra region packets (ruby etc.) stored alongside the pending packet.
     // Released and rtStop-corrected together with the primary pending packet.
