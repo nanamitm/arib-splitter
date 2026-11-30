@@ -21,8 +21,13 @@ and the Release x64 solution, then run these tests again.
   the real `GetNextPacket()` using a deterministic FFmpeg input format. It checks
   caption hand-over on replacement, hold-interval re-sends, clear timing, EOF,
   explicit waits, flushing, Profile A/C, caption/superimpose selection, and
-  buffer reference release. It also checks which caption cells are merged into
-  one ASS event: only glyphs one em wide in the caption font. These checks
+  buffer reference release. Timing regressions include an increase in mux lead
+  before a clear/replacement and a new caption arriving before the A/V clock
+  resets, including explicit waits and a container duration on the old timeline.
+  Look-ahead tests check input order, bounded prefetch, selection changes, seek,
+  cached EOF/EAGAIN, destruction, and the bypass for live input. It also checks
+  which caption cells are merged into one ASS event: only glyphs one em wide
+  in the caption font. These checks
   measure MS Gothic and MS PGothic, so they need the Japanese fonts installed.
 - `registry_tests.cpp` runs the production registration helpers with HKCR and
   HKLM redirected to temporary HKCU keys. It checks restoration, repeat install,
@@ -36,7 +41,15 @@ and the Release x64 solution, then run these tests again.
 
 - `splitter_tests.cpp` exercises production input callbacks with a deterministic
   `IAsyncReader`: complete/partial reads, unavailable length, EOF, and signed
-  end-relative seeks. It runs the demux worker to verify seek failure propagation,
+  end-relative seeks. It checks exact byte positions beyond the downloaded prefix,
+  invalid/overflowing seeks, and upstream time seeks with buffered data or EOF/error.
+  A blocking reader exercises cancellation on stop, initialization, close and seek,
+  including resuming input reads during a seek while outputs remain flushed,
+  that a canceled read leaves no AVIO error that would hide the real EOF, and
+  that a stop canceling a restart seek is not reported as a playback error.
+  While opening, a URL download in progress reads from its downloaded edge instead
+  of waiting for the tail that FFmpeg probes for the duration.
+  It runs the demux worker to verify seek failure propagation,
   position rollback, blocked packet delivery, retry, and recovery, and that an
   unseekable source reports the failure but keeps playing its previous segment. PCM tests check
   mono passthrough and multi-channel interleaving while counting input-buffer

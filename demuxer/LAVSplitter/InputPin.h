@@ -33,6 +33,16 @@ class CLAVInputPin
     ~CLAVInputPin(void);
 
     HRESULT GetAVIOContext(AVIOContext **ppContext);
+    HRESULT BeginReadFlush();
+    HRESULT EndReadFlush();
+    // True while a stop, close or seek has canceled input reads and not yet resumed them.
+    bool IsReadFlushing() { return InterlockedCompareExchange(&m_readFlushing, 0, 0) != 0; }
+    // Set while the demuxer opens this input (format probing and duration estimation).
+    void SetOpening(bool opening)
+    {
+        CAutoLock lock(this);
+        m_bOpening = opening;
+    }
 
     DECLARE_IUNKNOWN;
     STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void **ppv);
@@ -69,4 +79,9 @@ class CLAVInputPin
     IStreamSourceControl *m_pStreamControl = nullptr;
 
     BOOL m_bURLSource = false;
+    bool m_bOpening = false;
+    // Separate from the read/position lock: SyncRead may hold that lock while
+    // waiting for BeginFlush to cancel it.
+    CCritSec m_csReadFlush;
+    LONG m_readFlushing = 0;
 };

@@ -69,9 +69,9 @@ CLAVSplitter::CLAVSplitter(LPUNKNOWN pUnk, HRESULT *phr)
 
 CLAVSplitter::~CLAVSplitter()
 {
+    Close();
     SAFE_DELETE(m_pInput);
     SAFE_DELETE(m_pTrayIcon);
-    Close();
 
     // delete old pins
     for (CLAVOutputPin *pPin : m_pRetiredPins)
@@ -88,8 +88,10 @@ STDMETHODIMP CLAVSplitter::Close()
     CAutoLock cAutoLock(this);
 
     AbortOperation();
+    DeliverBeginFlush();
     CAMThread::CallWorker(CMD_EXIT);
     CAMThread::Close();
+    DeliverEndFlush();
 
     m_State = State_Stopped;
     DeleteOutputs();
@@ -555,7 +557,10 @@ STDMETHODIMP CLAVSplitter::CompleteInputConnection()
     }
 
     CLAVFDemuxer *pDemux = new CLAVFDemuxer(this, this);
-    if (FAILED(hr = pDemux->OpenInputStream(pContext, pszFileName, format, FALSE, bFileInput)))
+    m_pInput->SetOpening(true);
+    hr = pDemux->OpenInputStream(pContext, pszFileName, format, FALSE, bFileInput);
+    m_pInput->SetOpening(false);
+    if (FAILED(hr))
     {
         SAFE_DELETE(pDemux);
         return hr;
@@ -790,7 +795,6 @@ DWORD CLAVSplitter::ThreadProc()
 
     m_pDemuxer->Start();
 
-    m_fFlushing = false;
     m_eEndFlush.Set();
     for (DWORD cmd = (DWORD)-1;; cmd = GetRequest())
     {
@@ -802,6 +806,16 @@ DWORD CLAVSplitter::ThreadProc()
         }
 
         m_ePlaybackInit.Reset();
+
+        if (cmd == CMD_SEEK)
+        {
+            // BeginReadFlush canceled the old read so this command could be
+            // received. Seeking may itself read input; resume the reader here,
+            // while output pins stay flushed until the caller ends the flush.
+            if (m_pInput)
+                m_pInput->EndReadFlush();
+            m_pDemuxer->AbortOpening(0);
+        }
 
         HRESULT seekResult = S_OK;
         if (m_bPlaybackStarted || m_rtNewStart != 0 || cmd == CMD_SEEK)
@@ -816,6 +830,10 @@ DWORD CLAVSplitter::ThreadProc()
 
         if (FAILED(seekResult) && m_pDemuxer->IsSeekable())
         {
+            // A seek command resumes input reads before seeking, so input that is
+            // still canceled here was canceled by a stop or close, typically while
+            // restarting. That failure is not a playback error to report.
+            const bool canceled = m_pInput && m_pInput->IsReadFlushing();
             if (cmd != (DWORD)-1)
                 Reply(seekResult);
             m_eEndFlush.Wait();
@@ -823,7 +841,8 @@ DWORD CLAVSplitter::ThreadProc()
             // The demuxer may have moved while attempting the failed seek.
             // Do not label those packets with the requested segment. Wait for
             // a new seek or exit, and tell the graph that playback cannot resume.
-            NotifyEvent(EC_ERRORABORT, seekResult, 0);
+            if (!canceled)
+                NotifyEvent(EC_ERRORABORT, seekResult, 0);
             continue;
         }
 
@@ -1106,14 +1125,13 @@ STDMETHODIMP CLAVSplitter::Stop()
 {
     CAutoLock cAutoLock(this);
 
-    // Wait for playback to finish initializing
-    m_ePlaybackInit.Wait();
-
     // Ask network operations to exit
     if (m_pDemuxer)
         m_pDemuxer->AbortOpening(1);
 
     DeliverBeginFlush();
+    // Initialization can also be blocked in input I/O. Cancel it before waiting.
+    m_ePlaybackInit.Wait();
     CAMThread::CallWorker(CMD_EXIT);
     CAMThread::Close();
     DeliverEndFlush();
@@ -1178,6 +1196,8 @@ STDMETHODIMP CLAVSplitter::Run(REFERENCE_TIME tStart)
 void CLAVSplitter::DeliverBeginFlush()
 {
     m_fFlushing = true;
+    if (m_pInput)
+        m_pInput->BeginReadFlush();
 
     // flush all pins
     for (CLAVOutputPin *pPin : m_pPins)
@@ -1188,6 +1208,8 @@ void CLAVSplitter::DeliverBeginFlush()
 
 void CLAVSplitter::DeliverEndFlush()
 {
+    if (m_pInput)
+        m_pInput->EndReadFlush();
     // flush all pins
     for (CLAVOutputPin *pPin : m_pPins)
     {
@@ -1359,6 +1381,8 @@ STDMETHODIMP CLAVSplitter::SetPositionsInternal(void *caller, LONGLONG *pCurrent
     DbgLog((LOG_TRACE, 20, " -> Performing seek to %I64d", m_rtNewStart));
     if (ThreadExists())
     {
+        if (m_pDemuxer)
+            m_pDemuxer->AbortOpening(1);
         DeliverBeginFlush();
         const HRESULT hr = static_cast<HRESULT>(CallWorker(CMD_SEEK));
         if (FAILED(hr))
