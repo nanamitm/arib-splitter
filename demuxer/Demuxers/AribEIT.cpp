@@ -216,6 +216,19 @@ std::string AribDecodeString(const uint8_t *data, size_t size)
     int gl = 0, gr = 2;
     bool middleSize = false;
     std::string out;
+    bool lastCharSupported = false;
+    size_t lastCharStart = 0;
+    bool alternativeActive = false;
+    bool skipAlternative = false;
+
+    auto putCodepoint = [&](uint32_t cp) {
+        if (skipAlternative)
+            return;
+        lastCharStart = out.size();
+        lastCharSupported = cp != 0 && cp != 0xFFFD;
+        if (cp)
+            AppendUTF8(out, cp);
+    };
 
     size_t i = 0;
     auto putChar = [&](const AribCodeSet &cs, uint8_t c1) {
@@ -228,8 +241,7 @@ std::string AribDecodeString(const uint8_t *data, size_t size)
             if (c2 < 0x21 || c2 > 0x7E)
                 return;
         }
-        if (uint32_t cp = AribCharToUnicode(cs, c1, c2, middleSize))
-            AppendUTF8(out, cp);
+        putCodepoint(AribCharToUnicode(cs, c1, c2, middleSize));
     };
 
     while (i < size)
@@ -244,10 +256,10 @@ std::string AribDecodeString(const uint8_t *data, size_t size)
         {
         case 0x20: // SP
         case 0xA0:
-            AppendUTF8(out, middleSize ? 0x20 : 0x3000);
+            putCodepoint(middleSize ? 0x20 : 0x3000);
             break;
         case 0x0D: // APR, a line break in an SI text
-            out += ' ';
+            putCodepoint(' ');
             break;
         case 0x0E: // LS1
             gl = 1;
@@ -325,6 +337,33 @@ std::string AribDecodeString(const uint8_t *data, size_t size)
                 ++i;
             ++i;
             break;
+        case 0x9B: { // CSI: parameters/intermediates followed by a final byte
+            const size_t start = i;
+            while (i < size && data[i] >= 0x20 && data[i] <= 0x3F)
+                ++i;
+            if (i >= size || data[i] < 0x40 || data[i] > 0x7E)
+                break;
+            const uint8_t final = data[i++];
+            // XCS 0/1: use the alternative only when the preceding character
+            // could not be mapped. Still parse shifts/designations in a skipped
+            // alternative, since they also affect the text after its end.
+            if (final == 0x66 && i - start == 3 && data[start + 1] == 0x20)
+            {
+                if (data[start] == 0x30 && !alternativeActive)
+                {
+                    alternativeActive = true;
+                    skipAlternative = lastCharSupported;
+                    if (!skipAlternative)
+                        out.resize(lastCharStart); // remove an unmapped U+FFFD
+                }
+                else if (data[start] == 0x31)
+                {
+                    alternativeActive = false;
+                    skipAlternative = false;
+                }
+            }
+            break;
+        }
         default:
             // The other C0/C1 controls carry no text.
             break;
@@ -635,8 +674,11 @@ bool AribScanEIT(AVIOContext *pb, int serviceId, AribEITAudio &eit)
         if (n <= 0)
             break;
         total += n;
-        data.erase(data.begin(), data.begin() + pos);
-        pos = 0;
+        // A complete 188-byte payload can end before the next record boundary
+        // (M2TS prefix / RS parity). Carry that remaining skip across reads.
+        const size_t consumed = (std::min)(pos, data.size());
+        data.erase(data.begin(), data.begin() + consumed);
+        pos -= consumed;
         data.insert(data.end(), chunk.begin(), chunk.begin() + n);
 
         if (!packetSize)
@@ -655,7 +697,7 @@ bool AribScanEIT(AVIOContext *pb, int serviceId, AribEITAudio &eit)
             if (!packetSize)
                 continue;
         }
-        while (pos + packetSize <= data.size())
+        while (pos + 188 <= data.size())
         {
             const uint8_t *p = data.data() + pos;
             if (p[0] != 0x47)
