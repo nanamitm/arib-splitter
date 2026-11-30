@@ -186,6 +186,12 @@ Three ways to change it:
 The setting persists and applies from the next frame, so switching mid-program
 is immediate.
 
+The playback selection menu is available only when the active decoder exposes
+dual-mono selection. The bundled FFmpeg AAC decoder supports it; its LATM
+decoder currently does not, so LATM input has no main/sub selection menu.
+The saved setting remains an AAC preference and is applied when AAC input is
+opened again.
+
 ## Configuration
 
 Place `ARIBSplitter.ini` in the same folder as `ARIBSplitter.ax`.
