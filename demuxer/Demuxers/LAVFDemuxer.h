@@ -293,6 +293,8 @@ class CLAVFDemuxer
     std::deque<AVPacket *> m_aribReadAhead;
     bool m_aribReadAheadEnabled = false;
     size_t m_aribReadAheadBytes = 0;
+    // A read error met while prefetching, returned after the prefetched packets.
+    // EOF is not kept: the input may have grown by the time it would be returned.
     int m_aribReadAheadResult = 0;
 
     // Extra region packets (ruby etc.) stored alongside the pending packet.

@@ -719,11 +719,12 @@ static int seekStub(AVFormatContext *, int, int64_t, int)
 static void readAheadTests(ILAVFSettingsInternal *settings)
 {
     CCritSec lock;
-    for (int action : {0, 1, 2, 3, 4})
+    for (int action : {0, 1, 2, 3, 4, 5})
     {
         Feed feed;
         feed.samples.push_back({0, 0, textPES()});
-        const int endMs = action == 1 ? 8000 : 12000;
+        // Short inputs let the look-ahead reach the current end of the input.
+        const int endMs = action == 1 || action == 5 ? 8000 : 12000;
         for (int ms = 0; ms <= endMs; ms += 20)
             feed.samples.push_back({1, ms, {0, 0, 0, 0}});
         if (action == 4)
@@ -756,7 +757,35 @@ static void readAheadTests(ILAVFSettingsInternal *settings)
                 check(d.bufferedPackets() == 0 && feed.next < 300, "live mode does not read ahead");
             else
                 check(d.bufferedPackets() > 0 && feed.next <= 517, "file prefetch has a bounded horizon");
-            if (action == 1)
+            if (action == 5)
+            {
+                // A recording still being written: the look-ahead met the current
+                // end, then the file grew before playback reached that point.
+                check(feed.next == feed.samples.size(), "look-ahead reached the current end of the input");
+                for (int ms = endMs + 20; ms <= 10000; ms += 20)
+                    feed.samples.push_back({1, ms, {0, 0, 0, 0}});
+                REFERENCE_TIME captionStop = 0;
+                for (int i = 0; i < 1000; ++i)
+                {
+                    Packet *p = nullptr;
+                    const HRESULT hr = d.GetNextPacket(&p);
+                    if (FAILED(hr))
+                        break;
+                    if (p && p->StreamId == 1)
+                    {
+                        check(p->rtStart == audioPackets * 200000LL, "growing input keeps packet order");
+                        ++audioPackets;
+                    }
+                    else if (p)
+                        captionStop = (std::max)(captionStop, p->rtStop);
+                    delete p;
+                }
+                check(audioPackets == 501, "EOF met by look-ahead does not hide data appended later");
+                // A stale EOF would hand the pending caption over at the old end of
+                // the input (8 s) instead of keeping it until the real end (10 s).
+                check(captionStop >= 100000000LL, "pending caption survives the end met by look-ahead");
+            }
+            else if (action == 1)
             {
                 format.read_seek = seekStub;
                 const HRESULT hr = d.SeekByte(0, AVSEEK_FLAG_ANY);
@@ -767,7 +796,7 @@ static void readAheadTests(ILAVFSettingsInternal *settings)
                 feed.samples.push_back({1, 0, {0, 0, 0, 0}});
                 Packet *p = nullptr;
                 check(d.GetNextPacket(&p) == S_OK && p && p->StreamId == 1 && p->rtStart == 0,
-                      "seek discards cached EOF and reads the new position");
+                      "seek after the look-ahead reached EOF reads the new position");
                 delete p;
             }
             else if (action != 2)

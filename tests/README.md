@@ -25,7 +25,8 @@ and the Release x64 solution, then run these tests again.
   before a clear/replacement and a new caption arriving before the A/V clock
   resets, including explicit waits and a container duration on the old timeline.
   Look-ahead tests check input order, bounded prefetch, selection changes, seek,
-  cached EOF/EAGAIN, destruction, and the bypass for live input. It also checks
+  EAGAIN kept in input order, EOF not kept so a growing recording keeps being
+  read, destruction, and the bypass for live input. It also checks
   which caption cells are merged into one ASS event: only glyphs one em wide
   in the caption font. These checks
   measure MS Gothic and MS PGothic, so they need the Japanese fonts installed.
