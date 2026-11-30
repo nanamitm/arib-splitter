@@ -950,7 +950,12 @@ REFERENCE_TIME CLAVFDemuxer::AribCommitTime(int pendingKey, REFERENCE_TIME now)
             if (result < 0)
             {
                 av_packet_free(&packet);
-                m_aribReadAheadResult = result;
+                // EOF here only means "nothing more yet": a file still being
+                // recorded can grow before playback reaches this point, so read
+                // again then instead of replaying a stale EOF. Keep other errors
+                // in input order behind the packets already prefetched.
+                if (result != AVERROR_EOF)
+                    m_aribReadAheadResult = result;
                 break;
             }
             m_aribReadAheadBytes += AribReadAheadPacketBytes(packet);
