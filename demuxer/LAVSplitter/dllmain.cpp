@@ -26,6 +26,7 @@
 // --------------------------------------------------------------------------------
 
 #include "stdafx.h"
+#include <algorithm>
 
 // Initialize the GUIDs
 #include <InitGuid.h>
@@ -97,6 +98,8 @@ static const LPCWSTR kTsExtensions[] = {
 // uninstallation puts it back instead of deleting the key outright.
 static const LPCWSTR kRegistryBackupRoot = L"Software\\ARIBSplitter\\RegistryBackup";
 static const LPCWSTR kBackupExistedValue = L"__ARIBSplitterKeyExisted";
+static const LPCWSTR kValueBackupVersion = L"__ARIBSplitterValueBackup";
+static const LPCWSTR kTsSignatures[] = {L"0,1,,47", L"188,1,,47", L"376,1,,47"};
 
 static std::wstring GetClsidString(REFCLSID clsid)
 {
@@ -144,8 +147,8 @@ static bool ReadSourceFilterValue(HKEY hKey, std::wstring &value)
     return true;
 }
 
-// Copy every string value of |targetPath| into the backup area. Does nothing if
-// a backup already exists, so registering twice cannot overwrite the original.
+// Repeated registration preserves the original backup only while we still own
+// the mapping. A new owner starts a new registration lifetime.
 static void BackupRegistryKey(LPCWSTR targetPath, LPCWSTR backupName)
 {
     std::wstring backupPath = std::wstring(kRegistryBackupRoot) + L"\\" + backupName;
@@ -154,7 +157,18 @@ static void BackupRegistryKey(LPCWSTR targetPath, LPCWSTR backupName)
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, backupPath.c_str(), 0, KEY_QUERY_VALUE, &hExisting) == ERROR_SUCCESS)
     {
         RegCloseKey(hExisting);
-        return;
+        HKEY hCurrent = nullptr;
+        std::wstring current;
+        bool ours = false;
+        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, targetPath, 0, KEY_QUERY_VALUE, &hCurrent) == ERROR_SUCCESS)
+        {
+            ours = ReadSourceFilterValue(hCurrent, current) &&
+                   _wcsicmp(current.c_str(), GetClsidString(__uuidof(CLAVSplitterSource)).c_str()) == 0;
+            RegCloseKey(hCurrent);
+        }
+        if (ours)
+            return;
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, backupPath.c_str());
     }
 
     HKEY hBackup = nullptr;
@@ -166,6 +180,8 @@ static void BackupRegistryKey(LPCWSTR targetPath, LPCWSTR backupName)
     DWORD existed = (RegOpenKeyExW(HKEY_CLASSES_ROOT, targetPath, 0, KEY_QUERY_VALUE, &hTarget) == ERROR_SUCCESS) ? 1 : 0;
     RegSetValueExW(hBackup, kBackupExistedValue, 0, REG_DWORD, reinterpret_cast<const BYTE *>(&existed),
                    sizeof(existed));
+    const DWORD version = 1;
+    RegSetValueExW(hBackup, kValueBackupVersion, 0, REG_DWORD, reinterpret_cast<const BYTE *>(&version), sizeof(version));
 
     if (existed)
     {
@@ -178,7 +194,7 @@ static void BackupRegistryKey(LPCWSTR targetPath, LPCWSTR backupName)
             LONG r = RegEnumValueW(hTarget, i, name, &nameLen, nullptr, &type, nullptr, &bytes);
             if (r == ERROR_NO_MORE_ITEMS)
                 break;
-            if (r != ERROR_SUCCESS || type != REG_SZ)
+            if (r != ERROR_SUCCESS)
                 continue;
 
             std::vector<BYTE> data(bytes ? bytes : sizeof(WCHAR), 0);
@@ -187,7 +203,7 @@ static void BackupRegistryKey(LPCWSTR targetPath, LPCWSTR backupName)
             if (RegEnumValueW(hTarget, i, name, &nameLen, nullptr, &type, data.data(), &dataLen) != ERROR_SUCCESS)
                 continue;
 
-            RegSetValueExW(hBackup, name, 0, REG_SZ, data.data(), dataLen);
+            RegSetValueExW(hBackup, name, 0, type, data.data(), dataLen);
         }
         RegCloseKey(hTarget);
     }
@@ -199,26 +215,31 @@ static void BackupRegistryKey(LPCWSTR targetPath, LPCWSTR backupName)
 // key still points at us - if another filter has taken over since, leave it be.
 static void RestoreRegistryKey(LPCWSTR targetPath, LPCWSTR backupName, const std::wstring &ourClsid)
 {
+    std::wstring backupPath = std::wstring(kRegistryBackupRoot) + L"\\" + backupName;
     HKEY hTarget = nullptr;
-    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, targetPath, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hTarget) != ERROR_SUCCESS)
+    const LONG opened = RegOpenKeyExW(HKEY_CLASSES_ROOT, targetPath, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hTarget);
+    if (opened != ERROR_SUCCESS)
+    {
+        if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND)
+            RegDeleteTreeW(HKEY_LOCAL_MACHINE, backupPath.c_str());
         return;
+    }
 
     std::wstring current;
     bool ours = ReadSourceFilterValue(hTarget, current) && _wcsicmp(current.c_str(), ourClsid.c_str()) == 0;
-    RegCloseKey(hTarget);
     if (!ours)
+    {
+        RegCloseKey(hTarget);
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, backupPath.c_str());
         return;
+    }
 
-    std::wstring backupPath = std::wstring(kRegistryBackupRoot) + L"\\" + backupName;
     HKEY hBackup = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, backupPath.c_str(), 0, KEY_QUERY_VALUE, &hBackup) != ERROR_SUCCESS)
     {
         // No backup (installed by an older build): drop only our own value.
-        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, targetPath, 0, KEY_SET_VALUE, &hTarget) == ERROR_SUCCESS)
-        {
-            RegDeleteValueW(hTarget, L"Source Filter");
-            RegCloseKey(hTarget);
-        }
+        RegDeleteValueW(hTarget, L"Source Filter");
+        RegCloseKey(hTarget);
         return;
     }
 
@@ -230,39 +251,38 @@ static void RestoreRegistryKey(LPCWSTR targetPath, LPCWSTR backupName, const std
         type != REG_DWORD)
         existed = 1;
 
-    if (!existed)
+    // Restore only values we write, and only if they still contain our data.
+    // Other values and subkeys may have been added by another application.
+    std::vector<std::pair<std::wstring, std::wstring>> owned = {{L"Source Filter", ourClsid}};
+    if (wcscmp(backupName, L"MPEG2_TRANSPORT") == 0)
     {
-        // The key did not exist before we installed, so it is ours to remove.
-        RegCloseKey(hBackup);
-        RegDeleteTreeW(HKEY_CLASSES_ROOT, targetPath);
-        RegDeleteTreeW(HKEY_LOCAL_MACHINE, backupPath.c_str());
-        return;
+        for (size_t i = 0; i < ARRAYSIZE(kTsSignatures); ++i)
+            owned.push_back({std::to_wstring(i), kTsSignatures[i]});
     }
-
-    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, targetPath, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hTarget) == ERROR_SUCCESS)
+    for (const auto &value : owned)
     {
-        // Remove the string values we added (anything not in the backup), then
-        // write the saved ones back.
-        std::vector<std::wstring> toDelete;
-        for (DWORD i = 0;; i++)
+        WCHAR data[128] = {};
+        DWORD size = sizeof(data);
+        if (RegGetValueW(hTarget, nullptr, value.first.c_str(), RRF_RT_REG_SZ, nullptr, data, &size) != ERROR_SUCCESS ||
+            _wcsicmp(data, value.second.c_str()) != 0)
+            continue;
+        DWORD savedType = 0, savedBytes = 0;
+        LONG r = RegQueryValueExW(hBackup, value.first.c_str(), nullptr, &savedType, nullptr, &savedBytes);
+        if (r == ERROR_SUCCESS)
         {
-            WCHAR name[16384] = {};
-            DWORD nameLen = ARRAYSIZE(name);
-            DWORD valType = 0;
-            LONG r = RegEnumValueW(hTarget, i, name, &nameLen, nullptr, &valType, nullptr, nullptr);
-            if (r == ERROR_NO_MORE_ITEMS)
-                break;
-            if (r != ERROR_SUCCESS || valType != REG_SZ)
-                continue;
-
-            DWORD savedBytes = 0;
-            DWORD savedType = 0;
-            if (RegQueryValueExW(hBackup, name, nullptr, &savedType, nullptr, &savedBytes) != ERROR_SUCCESS)
-                toDelete.push_back(name);
+            std::vector<BYTE> saved(savedBytes ? savedBytes : 1);
+            if (RegQueryValueExW(hBackup, value.first.c_str(), nullptr, &savedType, saved.data(), &savedBytes) == ERROR_SUCCESS)
+                RegSetValueExW(hTarget, value.first.c_str(), 0, savedType, saved.data(), savedBytes);
         }
-        for (const auto &name : toDelete)
-            RegDeleteValueW(hTarget, name.c_str());
-
+        else if (r == ERROR_FILE_NOT_FOUND)
+            RegDeleteValueW(hTarget, value.first.c_str());
+    }
+    // Older builds deleted whole extension keys at registration. Recover their
+    // saved metadata only where nothing has since been written in its place.
+    DWORD version = 0;
+    bytes = sizeof(version);
+    if (RegQueryValueExW(hBackup, kValueBackupVersion, nullptr, &type, reinterpret_cast<BYTE *>(&version), &bytes) == ERROR_FILE_NOT_FOUND)
+    {
         for (DWORD i = 0;; i++)
         {
             WCHAR name[16384] = {};
@@ -275,6 +295,10 @@ static void RestoreRegistryKey(LPCWSTR targetPath, LPCWSTR backupName, const std
             if (r != ERROR_SUCCESS || valType != REG_SZ)
                 continue;
 
+            if (std::any_of(owned.begin(), owned.end(), [&](const auto &v) { return v.first == name; }) ||
+                RegQueryValueExW(hTarget, name, nullptr, nullptr, nullptr, nullptr) != ERROR_FILE_NOT_FOUND)
+                continue;
+
             std::vector<BYTE> data(valBytes ? valBytes : sizeof(WCHAR), 0);
             DWORD dataLen = (DWORD)data.size();
             nameLen = ARRAYSIZE(name);
@@ -283,9 +307,14 @@ static void RestoreRegistryKey(LPCWSTR targetPath, LPCWSTR backupName, const std
 
             RegSetValueExW(hTarget, name, 0, REG_SZ, data.data(), dataLen);
         }
-        RegCloseKey(hTarget);
     }
-
+    DWORD subkeys = 0, values = 0;
+    const bool empty = RegQueryInfoKeyW(hTarget, nullptr, nullptr, nullptr, &subkeys, nullptr, nullptr,
+                                       &values, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS &&
+                       subkeys == 0 && values == 0;
+    RegCloseKey(hTarget);
+    if (!existed && empty)
+        RegDeleteKeyW(HKEY_CLASSES_ROOT, targetPath);
     RegCloseKey(hBackup);
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, backupPath.c_str());
 }
@@ -337,17 +366,12 @@ static HRESULT RegisterTsSourceFilters()
     if (!streamKeyPath.empty())
         BackupRegistryKey(streamKeyPath.c_str(), L"MPEG2_TRANSPORT");
 
-    // RegisterSourceFilter deletes these extension keys. Save them before
-    // calling it, otherwise RegisterExtensionSourceFilter sees empty keys.
-    for (LPCWSTR ext : kTsExtensions)
-        BackupRegistryKey(GetExtensionKeyPath(ext).c_str(), ext + 1);
-
     std::list<LPCWSTR> chkbytes;
-    chkbytes.push_back(L"0,1,,47");
-    chkbytes.push_back(L"188,1,,47");
-    chkbytes.push_back(L"376,1,,47");
+    for (auto signature : kTsSignatures)
+        chkbytes.push_back(signature);
+    // Extension mappings are updated below without deleting their metadata.
     RegisterSourceFilter(__uuidof(CLAVSplitterSource), MEDIASUBTYPE_MPEG2_TRANSPORT,
-                         chkbytes, L".ts", L".m2ts", L".mts", L".m2t", nullptr);
+                         chkbytes, nullptr);
 
     HRESULT hr = S_OK;
     for (LPCWSTR ext : kTsExtensions)

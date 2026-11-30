@@ -72,6 +72,7 @@ int main()
         set(streamPath, L"0", L"original signature");
         check(SUCCEEDED(RegisterTsSourceFilters()), "register");
         check(SUCCEEDED(RegisterTsSourceFilters()), "repeat registration");
+        check(get(GetExtensionKeyPath(L".ts"), L"Subtype") == L"original subtype", "registration preserves metadata");
         for (auto ext : kTsExtensions)
             check(get(GetExtensionKeyPath(ext), L"Source Filter") == GetClsidString(__uuidof(CLAVSplitterSource)),
                   "new mapping");
@@ -89,7 +90,48 @@ int main()
               "remove originally absent mapping");
         check(get(streamPath, L"Source Filter") == oldClsid, "restore stream owner");
         check(get(streamPath, L"0") == L"original signature", "restore stream signature");
+        check(SUCCEEDED(RegisterTsSourceFilters()), "reinstall after subsequent owner");
+        UnregisterTsSourceFilters();
+        check(get(GetExtensionKeyPath(L".mts"), L"Source Filter") == newOwner, "reinstall restores most recent owner");
+
+        check(SUCCEEDED(RegisterTsSourceFilters()), "register for value ownership tests");
+        set(GetExtensionKeyPath(L".ts"), L"AddedByOtherApp", L"keep string");
+        set(GetExtensionKeyPath(L".ts"), L"Subtype", L"updated subtype");
+        set(GetExtensionKeyPath(L".m2t"), L"AddedByOtherApp", L"keep new key");
+        set(GetExtensionKeyPath(L".m2t") + L"\\OtherApp", L"Setting", L"keep subkey");
+        set(streamPath, L"1", L"updated signature");
+        set(streamPath, L"3", L"additional signature");
+        UnregisterTsSourceFilters();
+        check(get(GetExtensionKeyPath(L".ts"), L"AddedByOtherApp") == L"keep string", "preserve new metadata");
+        check(get(GetExtensionKeyPath(L".ts"), L"Subtype") == L"updated subtype", "preserve updated metadata");
+        check(get(GetExtensionKeyPath(L".m2t"), L"AddedByOtherApp") == L"keep new key", "preserve new key metadata");
+        check(get(GetExtensionKeyPath(L".m2t") + L"\\OtherApp", L"Setting") == L"keep subkey", "preserve new subkeys");
+        check(get(streamPath, L"0") == L"original signature", "restore only unchanged owned signatures");
+        check(get(streamPath, L"1") == L"updated signature", "preserve replaced signature");
+        check(get(streamPath, L"3") == L"additional signature", "preserve additional signature");
+
+        check(SUCCEEDED(RegisterTsSourceFilters()), "register before owner switches without uninstall");
+        set(GetExtensionKeyPath(L".ts"), L"Source Filter", newOwner);
+        check(SUCCEEDED(RegisterTsSourceFilters()), "register again after owner switches");
+        UnregisterTsSourceFilters();
+        check(get(GetExtensionKeyPath(L".ts"), L"Source Filter") == newOwner, "refresh stale backup at registration");
+
+        // Simulate an older build which deleted extension metadata when registering.
+        const auto legacyPath = GetExtensionKeyPath(L".legacy-test");
+        set(legacyPath, L"Source Filter", oldClsid);
+        set(legacyPath, L"Subtype", L"legacy subtype");
+        BackupRegistryKey(legacyPath.c_str(), L"legacy-test");
+        HKEY backup = nullptr;
+        const std::wstring backupPath = std::wstring(kRegistryBackupRoot) + L"\\legacy-test";
+        check(RegOpenKeyExW(HKEY_LOCAL_MACHINE, backupPath.c_str(), 0, KEY_SET_VALUE, &backup) == 0, "open legacy backup");
+        RegDeleteValueW(backup, kValueBackupVersion);
+        RegCloseKey(backup);
+        RegDeleteTreeW(HKEY_CLASSES_ROOT, legacyPath.c_str());
+        set(legacyPath, L"Source Filter", GetClsidString(__uuidof(CLAVSplitterSource)));
+        RestoreRegistryKey(legacyPath.c_str(), L"legacy-test", GetClsidString(__uuidof(CLAVSplitterSource)));
+        check(get(legacyPath, L"Subtype") == L"legacy subtype", "recover metadata deleted by older registration");
         puts("PASS: original mappings, repeat install, absent key, subsequent owner, stream mapping");
+        puts("PASS: reinstall, per-value ownership, new metadata/subkeys and legacy backups");
         return 0;
     }
     catch (const std::exception &e)
