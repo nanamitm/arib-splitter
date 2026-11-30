@@ -1321,12 +1321,18 @@ static void BuildASSCharParts(const aribcc_caption_t &caption,
     int assFs   = (caption.plane_height > 0 && scaledH > 0)
                   ? (int)(scaledH * 1080.0 / caption.plane_height) : 0;
     if (assFs > 0) { char b[32]; snprintf(b, sizeof(b), "{\\fs%d}", assFs); style += b; }
-    float effectiveHScale = ch.char_horizontal_scale;
     uint32_t cp = DecodeFirstUTF8Codepoint(ch.u8str);
-    bool needsGlyphSquish = ch.type != ARIBCC_CHARTYPE_DRCS &&
-                            effectiveHScale < 0.99f &&
-                            !IsUnicodeHalfwidthGlyph(cp);
-    int fscx = needsGlyphSquish ? (int)std::lround(effectiveHScale * 100.0f) : 100;
+    int fscx = 100;
+    if (ch.type != ARIBCC_CHARTYPE_DRCS && ch.char_width > 0 && scaledH > 0)
+    {
+        // \fs scales both axes. Express the requested width relative to that
+        // height, rather than applying the horizontal size control twice for
+        // small characters or losing it entirely for double-width characters.
+        // MSZ ASCII/kana replacements already have a half-em natural advance.
+        double naturalAspect = IsUnicodeHalfwidthGlyph(cp) ? 0.5 : 1.0;
+        double scaledW = ch.char_width * (double)ch.char_horizontal_scale;
+        fscx = (int)std::lround(100.0 * scaledW / (scaledH * naturalAspect));
+    }
     if (ShouldStretchASSGlyph(settings, ch, cp))
         fscx = (int)std::lround((double)fscx * settings.stretchScale / 100.0);
     if (fscx != 100)
