@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
+#include <thread>
+#include <climits>
 
 CFactoryTemplate g_Templates[1] = {};
 int g_cTemplates = 0;
@@ -28,6 +30,10 @@ struct Reader : IAsyncReader
 {
     const std::vector<BYTE> data{0x47, 1, 2, 3, 4, 5, 6};
     bool reliableLength = true;
+    LONGLONG availableOverride = -1;
+    std::atomic<bool> blockNextRead{false}, flushing{false};
+    std::atomic<int> flushBegins{0}, flushEnds{0};
+    CAMEvent readEntered{TRUE}, releaseRead{TRUE};
     std::vector<LONGLONG> singleByteReads;
 
     STDMETHODIMP QueryInterface(REFIID iid, void **object) override
@@ -52,6 +58,16 @@ struct Reader : IAsyncReader
     STDMETHODIMP SyncReadAligned(IMediaSample *) override { return E_NOTIMPL; }
     STDMETHODIMP SyncRead(LONGLONG pos, LONG size, BYTE *buffer) override
     {
+        if (flushing)
+            return VFW_E_WRONG_STATE;
+        if (blockNextRead.exchange(false))
+        {
+            readEntered.Set();
+            if (!releaseRead.Wait(5000))
+                return VFW_E_TIMEOUT;
+            if (flushing)
+                return VFW_E_WRONG_STATE;
+        }
         if (size == 1)
             singleByteReads.push_back(pos);
         if (pos < 0 || size < 0)
@@ -66,11 +82,23 @@ struct Reader : IAsyncReader
     {
         if (!reliableLength)
             return E_NOTIMPL;
-        *total = *available = data.size();
+        *total = data.size();
+        *available = availableOverride < 0 ? data.size() : availableOverride;
         return S_OK;
     }
-    STDMETHODIMP BeginFlush() override { return S_OK; }
-    STDMETHODIMP EndFlush() override { return S_OK; }
+    STDMETHODIMP BeginFlush() override
+    {
+        ++flushBegins;
+        flushing = true;
+        releaseRead.Set();
+        return S_OK;
+    }
+    STDMETHODIMP EndFlush() override
+    {
+        ++flushEnds;
+        flushing = false;
+        return S_OK;
+    }
 };
 
 struct InputPinTest : CLAVInputPin
@@ -80,10 +108,12 @@ struct InputPinTest : CLAVInputPin
     {
         m_pAsyncReader = reader;
     }
-    ~InputPinTest() { m_pAsyncReader = nullptr; }
+    ~InputPinTest() { m_pAsyncReader = nullptr; m_pStreamControl = nullptr; }
     int read(BYTE *buffer, int size) { return Read(this, buffer, size); }
     int64_t seek(int64_t offset, int whence) { return Seek(this, offset, whence); }
     LONGLONG position() const { return m_llPos; }
+    void control(IStreamSourceControl *control) { m_pStreamControl = control; }
+    void urlSource(bool url) { m_bURLSource = url; }
 };
 
 static void inputTests(CLAVSplitter &filter)
@@ -111,11 +141,153 @@ static void inputTests(CLAVSplitter &filter)
     check(pin.seek(-3, SEEK_END) == 4, "negative end offset seeks before EOF");
     check(pin.read(buffer, 3) == 3 && memcmp(buffer, reader.data.data() + 4, 3) == 0, "read actual tail bytes");
     check(pin.seek(0, SEEK_END) == 7, "zero end offset seeks to EOF");
-    check(pin.seek(3, SEEK_END) == 7, "positive end offset clamps at EOF");
-    check(pin.seek(-100, SEEK_END) == 0, "end offset clamps at start");
+    check(pin.seek(3, SEEK_END) == 10, "positive end offset preserves the requested position");
+    check(pin.seek(-100, SEEK_END) < 0 && pin.position() == 10, "invalid end offset preserves old position");
+    check(pin.seek(0, SEEK_SET) == 0, "return to start");
     check(pin.seek(2, SEEK_CUR) == 2, "relative seek still works");
     check(pin.seek(0, AVSEEK_SIZE) == 7 && pin.position() == 2, "size query preserves position");
+    check(pin.seek(LLONG_MAX, SEEK_SET) == LLONG_MAX, "large absolute offset is preserved");
+    check(pin.seek(1, SEEK_CUR) < 0 && pin.position() == LLONG_MAX, "relative overflow preserves position");
+    check(pin.seek(LLONG_MIN, SEEK_END) < 0 && pin.position() == LLONG_MAX, "negative end target is rejected");
+    reader.reliableLength = false;
+    check(pin.seek(0, AVSEEK_SIZE) < 0 && pin.seek(0, SEEK_END) < 0 && pin.position() == LLONG_MAX,
+          "unknown length cannot fabricate a size or end-relative position");
     puts("PASS: input complete/partial reads, unreliable length, EOF, signed tail seeks");
+}
+
+struct StreamControl : IStreamSourceControl
+{
+    HRESULT result = S_OK;
+    STDMETHODIMP QueryInterface(REFIID, void **) override { return E_NOINTERFACE; }
+    STDMETHODIMP_(ULONG) AddRef() override { return 1; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP GetStreamDuration(REFERENCE_TIME *time) override { *time = 10000000; return S_OK; }
+    STDMETHODIMP SeekStream(REFERENCE_TIME) override { return result; }
+};
+
+static void inputSeekTests(CLAVSplitter &filter)
+{
+    {
+        HRESULT hr = S_OK;
+        Reader reader;
+        StreamControl control;
+        InputPinTest pin(&filter, &reader, &hr);
+        pin.control(&control);
+        BYTE buffer[3];
+        check(pin.read(buffer, 3) == 3 && pin.SeekStream(10000000) == S_OK,
+              "time seek succeeds before AVIO has been allocated");
+        check(pin.position() == 0 && pin.read(buffer, 3) == 3 && memcmp(buffer, reader.data.data(), 3) == 0,
+              "time seek also resets a reader without an AVIO context");
+    }
+    for (bool atEOF : {false, true})
+    {
+        HRESULT hr = S_OK;
+        Reader reader;
+        StreamControl control;
+        InputPinTest pin(&filter, &reader, &hr);
+        pin.control(&control);
+        AVIOContext *pb = nullptr;
+        check(pin.GetAVIOContext(&pb) == S_OK, "create input AVIO");
+        BYTE buffer[16] = {};
+        check(avio_read(pb, buffer, 3) == 3, "read old input through AVIO");
+        if (atEOF)
+        {
+            avio_read(pb, buffer, sizeof(buffer));
+            avio_read(pb, buffer, sizeof(buffer));
+            check(pb->eof_reached, "old input reached EOF");
+            pb->error = AVERROR(EIO);
+        }
+        check(pin.SeekStream(10000000) == S_OK, "upstream time seek succeeds");
+        check(pin.position() == 0 && avio_tell(pb) == 0 && !pb->eof_reached && !pb->error,
+              "time seek resets input position and AVIO EOF/error together");
+        AVFormatContext *ctx = avformat_alloc_context();
+        check(ctx != nullptr, "create byte-seek context");
+        ctx->pb = pb;
+        ctx->iformat = av_find_input_format("mpegts");
+        const int result = av_seek_frame(ctx, -1, 0, AVSEEK_FLAG_BYTE);
+        avformat_free_context(ctx);
+        check(result >= 0, "demuxer resets to byte zero after upstream time seek");
+        check(avio_read(pb, buffer, 3) == 3 && memcmp(buffer, reader.data.data(), 3) == 0,
+              "first bytes after upstream time seek come from the new input head");
+    }
+    for (HRESULT result : {E_FAIL, S_FALSE})
+    {
+        HRESULT hr = S_OK;
+        Reader reader;
+        StreamControl control;
+        control.result = result;
+        InputPinTest pin(&filter, &reader, &hr);
+        pin.control(&control);
+        AVIOContext *pb = nullptr;
+        check(pin.GetAVIOContext(&pb) == S_OK, "create unchanged input AVIO");
+        BYTE buffer[3];
+        check(avio_read(pb, buffer, 3) == 3, "buffer old input before unsuccessful seek");
+        const LONGLONG position = pin.position();
+        check(pin.SeekStream(10000000) == result && pin.position() == position && avio_tell(pb) == 3,
+              "unsuccessful upstream seek preserves input position");
+        check(avio_read(pb, buffer, 2) == 2 && memcmp(buffer, reader.data.data() + 3, 2) == 0,
+              "unsuccessful upstream seek preserves buffered input");
+    }
+    {
+        HRESULT hr = S_OK;
+        Reader reader;
+        InputPinTest pin(&filter, &reader, &hr);
+        AVIOContext *pb = nullptr;
+        check(pin.GetAVIOContext(&pb) == S_OK, "create progressive input AVIO");
+        reader.availableOverride = 3;
+        pb->direct = 1;
+        check(avio_seek(pb, 6, SEEK_SET) == 6 && avio_tell(pb) == 6 && pin.position() == 6,
+              "seek beyond downloaded prefix preserves the exact target in both layers");
+        reader.availableOverride = reader.data.size(); // Download completes before reading.
+        BYTE byte = 0;
+        check(avio_read(pb, &byte, 1) == 1 && byte == reader.data[6], "read the requested byte after download");
+    }
+    {
+        // Opening a download still in progress must not wait for its tail, which
+        // FFmpeg only reads to estimate the duration. After opening, and for other
+        // sources, seeks keep the exact position.
+        HRESULT hr = S_OK;
+        Reader reader;
+        InputPinTest pin(&filter, &reader, &hr);
+        reader.availableOverride = 3;
+        pin.SetOpening(true);
+        check(pin.seek(6, SEEK_SET) == 6 && pin.position() == 6,
+              "non-URL input keeps the exact position while opening");
+        pin.urlSource(true);
+        check(pin.seek(2, SEEK_SET) == 2 && pin.position() == 2,
+              "URL input seeks exactly within the downloaded prefix while opening");
+        check(pin.seek(6, SEEK_SET) == 3 && pin.position() == 3,
+              "URL input reads the download edge instead of waiting for the tail while opening");
+        reader.availableOverride = -1; // Download complete.
+        check(pin.seek(6, SEEK_SET) == 6 && pin.position() == 6,
+              "completed URL download seeks exactly while opening");
+        reader.availableOverride = 3;
+        pin.SetOpening(false);
+        check(pin.seek(6, SEEK_SET) == 6 && pin.position() == 6,
+              "URL input keeps the exact position after opening");
+        pin.urlSource(false);
+    }
+    {
+        // A read canceled by a flush must not leave a sticky AVIO error behind,
+        // or the real end of the input is reported as that error instead of EOF.
+        HRESULT hr = S_OK;
+        Reader reader;
+        InputPinTest pin(&filter, &reader, &hr);
+        AVIOContext *pb = nullptr;
+        check(pin.GetAVIOContext(&pb) == S_OK, "create canceled-read AVIO");
+        BYTE buffer[16] = {};
+        check(pin.BeginReadFlush() == S_OK, "begin input read flush");
+        check(avio_read(pb, buffer, 3) == AVERROR(EAGAIN), "read during flush is reported as a retryable cancel");
+        check(pin.EndReadFlush() == S_OK, "end input read flush");
+        check(avio_seek(pb, 0, SEEK_SET) == 0, "seek after canceled read");
+        check(avio_read(pb, buffer, sizeof(buffer)) == (int)reader.data.size() &&
+                  memcmp(buffer, reader.data.data(), reader.data.size()) == 0,
+              "input reads normally after a canceled read");
+        check(avio_read(pb, buffer, sizeof(buffer)) == AVERROR_EOF && !pb->error,
+              "end of input is still reported as EOF after a canceled read");
+    }
+    puts("PASS: upstream time seek/reset, EOF/error reset, failed seek retention, progressive input byte positions, "
+         "EOF after canceled read");
 }
 
 struct SeekDemuxer : CBaseDemuxer
@@ -150,16 +322,21 @@ struct SeekDemuxer : CBaseDemuxer
 
 struct SplitterTest : CLAVSplitter
 {
+    using CLAVSplitter::Close;
     using CLAVSplitter::SetPositionsInternal;
     explicit SplitterTest(HRESULT *hr) : CLAVSplitter(nullptr, hr) { SetRuntimeConfig(TRUE); }
-    void start(SeekDemuxer *demuxer)
+    void start(SeekDemuxer *demuxer, bool waitForInit = true)
     {
         demuxer->AddRef();
         m_pDemuxer = demuxer;
         m_ePlaybackInit.Reset();
         check(Create(), "create demux worker");
-        wait();
+        if (waitForInit)
+            wait();
     }
+    void replaceInput(CLAVInputPin *pin) { delete m_pInput; m_pInput = pin; }
+    void startPosition(REFERENCE_TIME position) { m_rtNewStart = position; }
+    void eventSink(IMediaEventSink *sink) { m_pSink = sink; }
     void wait() { check(m_ePlaybackInit.Wait(5000), "demux worker finishes seek or startup"); }
     bool retained(REFERENCE_TIME start, REFERENCE_TIME stop, BOOL stopValid) const
     {
@@ -189,6 +366,115 @@ struct SplitterTest : CLAVSplitter
         return packet.rtStart;
     }
 };
+
+struct BlockingDemuxer : SeekDemuxer
+{
+    InputPinTest *input;
+    bool blockInStart;
+    std::atomic<int> seekRead{0};
+    BlockingDemuxer(CCritSec *lock, InputPinTest *pin, bool startup)
+        : SeekDemuxer(lock), input(pin), blockInStart(startup) {}
+    STDMETHODIMP Start() override
+    {
+        if (blockInStart)
+        {
+            BYTE byte;
+            input->read(&byte, 1);
+        }
+        return S_OK;
+    }
+    STDMETHODIMP GetNextPacket(Packet **packet) override
+    {
+        BYTE byte;
+        *packet = nullptr;
+        input->read(&byte, 1);
+        return E_FAIL;
+    }
+    STDMETHODIMP Seek(REFERENCE_TIME) override
+    {
+        BYTE byte;
+        seekRead = input->read(&byte, 1);
+        return seekRead == 1 ? seekResult.load() : E_FAIL;
+    }
+};
+
+struct EventSink : IMediaEventSink
+{
+    std::atomic<int> errorAborts{0};
+    STDMETHODIMP QueryInterface(REFIID, void **) override { return E_NOINTERFACE; }
+    STDMETHODIMP_(ULONG) AddRef() override { return 1; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP Notify(long code, LONG_PTR, LONG_PTR) override
+    {
+        if (code == EC_ERRORABORT)
+            ++errorAborts;
+        return S_OK;
+    }
+};
+
+static void blockedInputTests()
+{
+    // Cover ordinary playback, initialization before PlaybackInit is signaled,
+    // close, seeking that needs to read again after canceling the old read, and
+    // a stop that cancels the seek a restart performs before playback resumes.
+    for (int action : {0, 1, 2, 3, 4, 5})
+    {
+        Reader reader;
+        reader.blockNextRead = true;
+        EventSink events;
+        {
+            HRESULT hr = S_OK;
+            SplitterTest filter(&hr);
+            filter.eventSink(&events);
+            auto *pin = new InputPinTest(&filter, &reader, &hr);
+            filter.replaceInput(pin);
+            auto *demuxer = new BlockingDemuxer(&filter, pin, action == 1);
+            if (action == 4)
+                demuxer->seekResult = E_ACCESSDENIED;
+            if (action == 5)
+                filter.startPosition(10000000); // Restart: the worker seeks before playing.
+            filter.start(demuxer, action != 1 && action != 5);
+            check(reader.readEntered.Wait(2000), "worker enters blocking SyncRead");
+            CAMEvent done{TRUE};
+            HRESULT result = E_FAIL;
+            std::thread caller([&] {
+                if (action == 2)
+                    result = filter.Close();
+                else if (action == 3 || action == 4)
+                {
+                    LONGLONG position = 10000000;
+                    result = filter.SetPositions(&position, AM_SEEKING_AbsolutePositioning,
+                                                 nullptr, AM_SEEKING_NoPositioning);
+                }
+                else
+                    result = filter.Stop();
+                done.Set();
+            });
+            const bool completed = done.Wait(2000);
+            // Allow a broken implementation to unwind before failing the test.
+            reader.releaseRead.Set();
+            caller.join();
+            check(completed && result == (action == 4 ? E_ACCESSDENIED : S_OK),
+                  "stop/close/seek cancels input without an external release and reports the operation result");
+            check(reader.flushBegins == 1 && reader.flushEnds == 1 && !reader.flushing,
+                  "canceled input is flushed and resumed exactly once");
+            if (action == 3 || action == 4)
+            {
+                filter.wait();
+                check(demuxer->seekRead == 1, "seek can read upstream input before output flush ends");
+            }
+            if (action == 5)
+                check(demuxer->seekRead < 0, "stop cancels the restart seek's blocked read");
+        }
+        // The worker has exited with the filter, so every notification is in.
+        check(events.errorAborts == (action == 4 ? 1 : 0),
+              "only a real seek failure aborts playback; a stop canceling the restart seek does not");
+        check(reader.flushBegins == reader.flushEnds && !reader.flushing,
+              "teardown leaves the upstream reader out of flushing state");
+    }
+    puts("PASS: blocking input cancellation on stop, startup stop, close, seek and restart seek; "
+         "read resumes during seek; no error abort for a stop");
+}
 
 static void seekTests()
 {
@@ -549,6 +835,8 @@ int main()
         check(SUCCEEDED(hr), "construct splitter");
         filter.SetRuntimeConfig(TRUE);
         inputTests(filter);
+        inputSeekTests(filter);
+        blockedInputTests();
         seekTests();
         unseekableSeekTests();
         pcmTests(filter);

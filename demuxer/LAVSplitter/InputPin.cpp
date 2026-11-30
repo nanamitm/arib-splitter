@@ -21,6 +21,7 @@
 #include "InputPin.h"
 
 #include "LAVSplitter.h"
+#include <climits>
 
 #define READ_BUFFER_SIZE 131072
 
@@ -147,6 +148,11 @@ int CLAVInputPin::Read(void *opaque, uint8_t *buf, int buf_size)
 {
     CLAVInputPin *pin = static_cast<CLAVInputPin *>(opaque);
     CAutoLock lock(pin);
+    // Report a canceled read as EAGAIN, not EINTR: AVIO keeps any other error in
+    // pb->error until the context is reset, and avio_read then returns it instead
+    // of AVERROR_EOF at the real end of the input. EAGAIN is cleared on the next fill.
+    if (InterlockedCompareExchange(&pin->m_readFlushing, 0, 0))
+        return AVERROR(EAGAIN);
 
     // The URL source doesn't properly signal EOF in all cases, so make sure no stale data is in the buffer
     if (pin->m_bURLSource)
@@ -156,7 +162,7 @@ int CLAVInputPin::Read(void *opaque, uint8_t *buf, int buf_size)
     if (FAILED(hr))
     {
         DbgLog((LOG_TRACE, 10, L"Read failed at pos: %I64d, hr: 0x%X", pin->m_llPos, hr));
-        return AVERROR_EOF;
+        return InterlockedCompareExchange(&pin->m_readFlushing, 0, 0) ? AVERROR(EAGAIN) : AVERROR_EOF;
     }
 
     // The URL source can return S_OK even on incomplete reads, so run the length logic by it at all times
@@ -206,35 +212,65 @@ int64_t CLAVInputPin::Seek(void *opaque, int64_t offset, int whence)
     CLAVInputPin *pin = static_cast<CLAVInputPin *>(opaque);
     CAutoLock lock(pin);
 
-    LONGLONG total = 0;
-    LONGLONG available = 0;
-    pin->m_pAsyncReader->Length(&total, &available);
-
-    if (whence == SEEK_SET)
+    whence &= ~AVSEEK_FORCE;
+    LONGLONG base = 0;
+    if (whence == SEEK_END || whence == AVSEEK_SIZE)
     {
-        pin->m_llPos = offset;
+        LONGLONG total = 0, available = 0;
+        if (FAILED(pin->m_pAsyncReader->Length(&total, &available)) || total < 0)
+            return AVERROR(EIO);
+        if (whence == AVSEEK_SIZE)
+            return total;
+        base = total;
     }
     else if (whence == SEEK_CUR)
-    {
-        pin->m_llPos += offset;
-    }
-    else if (whence == SEEK_END)
-    {
-        pin->m_llPos = total + offset;
-    }
-    else if (whence == AVSEEK_SIZE)
-    {
-        return total;
-    }
-    else
-        return -1;
+        base = pin->m_llPos;
+    else if (whence != SEEK_SET)
+        return AVERROR(EINVAL);
 
-    if (pin->m_llPos > available)
-        pin->m_llPos = available;
-    else if (pin->m_llPos < 0)
-        pin->m_llPos = 0;
+    if ((offset > 0 && base > LLONG_MAX - offset) ||
+        (offset < 0 && base < LLONG_MIN - offset) || base + offset < 0)
+        return AVERROR(EINVAL);
 
+    // available is the downloaded prefix, not the addressable length. Preserve
+    // the exact position; SyncRead may wait until those bytes become available.
+    LONGLONG target = base + offset;
+    if (pin->m_bURLSource && pin->m_bOpening)
+    {
+        // While opening, FFmpeg seeks near the end of the file only to estimate the
+        // duration. On a download still in progress, waiting there would hold up
+        // opening until the whole file arrives. Read from the end of the downloaded
+        // prefix instead, as before. FFmpeg seeks back by absolute position when
+        // the estimate is done, which makes both positions agree again.
+        LONGLONG total = 0, available = 0;
+        if (SUCCEEDED(pin->m_pAsyncReader->Length(&total, &available)) && available >= 0 && available < total &&
+            target > available)
+        {
+            DbgLog((LOG_TRACE, 10, L"Seek to %I64d beyond download (%I64d) while opening", target, available));
+            target = available;
+        }
+    }
+    pin->m_llPos = target;
     return pin->m_llPos;
+}
+
+HRESULT CLAVInputPin::BeginReadFlush()
+{
+    CAutoLock lock(&m_csReadFlush);
+    if (!m_pAsyncReader || InterlockedCompareExchange(&m_readFlushing, 0, 0))
+        return S_FALSE;
+    InterlockedExchange(&m_readFlushing, 1);
+    return m_pAsyncReader->BeginFlush();
+}
+
+HRESULT CLAVInputPin::EndReadFlush()
+{
+    CAutoLock lock(&m_csReadFlush);
+    if (!m_pAsyncReader || !InterlockedCompareExchange(&m_readFlushing, 0, 0))
+        return S_FALSE;
+    const HRESULT hr = m_pAsyncReader->EndFlush();
+    InterlockedExchange(&m_readFlushing, 0);
+    return hr;
 }
 
 HRESULT CLAVInputPin::GetAVIOContext(AVIOContext **ppContext)
@@ -275,15 +311,19 @@ STDMETHODIMP CLAVInputPin::EndFlush()
 
 STDMETHODIMP CLAVInputPin::SeekStream(REFERENCE_TIME rtPosition)
 {
+    CAutoLock lock(this);
     CheckPointer(m_pStreamControl, E_NOTIMPL);
     HRESULT hr = m_pStreamControl->SeekStream(rtPosition);
-    if (SUCCEEDED(hr))
+    if (hr == S_OK)
     {
+        m_llPos = 0;
         // flush the avio context to remove any buffered data
         if (m_pAVIOContext)
         {
             avio_flush(m_pAVIOContext);
             m_pAVIOContext->pos = 0;
+            m_pAVIOContext->eof_reached = 0;
+            m_pAVIOContext->error = 0;
         }
     }
 
