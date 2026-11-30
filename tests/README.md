@@ -29,6 +29,10 @@ and the Release x64 solution, then run these tests again.
   which caption cells are merged into one ASS event: only glyphs one em wide
   in the caption font. These checks
   measure MS Gothic and MS PGothic, so they need the Japanese fonts installed.
+  EIT tests scan 188/192/204-byte TS whose last packet carries the EIT or TOT,
+  across 64 KiB read boundaries, and decode SI strings with XCS alternatives:
+  the original character when it maps to Unicode, otherwise the alternative,
+  with character set shifts inside a skipped alternative still applied.
 - `registry_tests.cpp` runs the production registration helpers with HKCR and
   HKLM redirected to temporary HKCU keys. It checks restoration, repeat install,
   absent mappings, and another filter taking ownership. System filter mappings
@@ -78,7 +82,8 @@ and the Release x64 solution, then run these tests again.
 These are native code, property-page and packet-level tests. They do not test MPC-BE's rendered
 subtitle appearance or audible output with recorded broadcast material.
 
-Run `sh tests/ffmpeg_build_tests.sh` from an MSYS2 shell to check the FFmpeg
+`run_tests.ps1` also runs `sh tests/ffmpeg_build_tests.sh` with MSYS2's or Git for
+Windows' `sh.exe` when one is found, and warns when it skips it. The script checks the FFmpeg
 build script's failure paths. It runs the production script in a temporary tree
 under `work/` with stub compiler/configure/make commands, verifying configure's
 exit status and diagnostics, make failure, and missing static zlib. It does not
