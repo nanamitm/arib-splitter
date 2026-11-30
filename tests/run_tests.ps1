@@ -36,6 +36,23 @@ try {
     Invoke-Checked 'cl.exe' ($common + @('tests\property_page_tests.cpp', '/Fo:work\property_page_tests.obj', '/Fe:bin_x64\property_page_tests.exe'))
     Invoke-Checked '.\bin_x64\property_page_tests.exe' @((Join-Path $repoRoot 'bin_x64'))
     Invoke-Checked (Get-Process -Id $PID).Path @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'package_tests.ps1'))
+    # The FFmpeg build script tests need a POSIX shell: MSYS2's, or the one that
+    # ships with Git for Windows. Skip them, loudly, when neither is available.
+    $sh = (Get-Command sh.exe -ErrorAction SilentlyContinue).Source
+    if (-not $sh) {
+        $git = (Get-Command git.exe -ErrorAction SilentlyContinue).Source
+        if ($git) {
+            $candidate = Join-Path (Split-Path -Parent (Split-Path -Parent $git)) 'bin\sh.exe'
+            if (Test-Path -LiteralPath $candidate) { $sh = $candidate }
+        }
+    }
+    if ($sh) {
+        # The stubbed failures write to stderr by design; judge the run by its exit code.
+        & { $ErrorActionPreference = 'Continue'; & $sh 'tests/ffmpeg_build_tests.sh' }
+        if ($LASTEXITCODE -ne 0) { throw "ffmpeg_build_tests.sh failed with exit code $LASTEXITCODE" }
+    } else {
+        Write-Warning 'SKIP: tests/ffmpeg_build_tests.sh (no sh.exe found)'
+    }
 } finally {
     Pop-Location
 }

@@ -166,8 +166,11 @@ class CLAVOutputPin
     void MakeISCRHappy();
 
   private:
-    // Delivery must never acquire the filter lock: Stop/Inactive can hold it
-    // while joining this worker. Media type readers/writers share this lock.
+    // Delivery itself must never acquire the filter lock: Stop/Inactive can hold
+    // it while joining this worker. Media type readers/writers share this lock.
+    // A downstream filter that calls back into this pin from Receive (for example
+    // ConnectionMediaType, which follows Connect's filter-then-media-type order)
+    // still takes the filter lock on this thread, as CBasePin always did.
     CCritSec m_csMT;
     std::deque<CMediaType> m_mts;
     CPacketQueue m_queue;

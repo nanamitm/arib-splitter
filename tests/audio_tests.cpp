@@ -131,15 +131,19 @@ static void capabilityAndEOFTests()
         const BYTE toc = frames == 1 ? 0x00 : frames == 2 ? 0x08 : 0x10;
         const int totalSamples = frames == 1 ? 480 : frames == 2 ? 960 : 1920;
         const int ordinarySamples = opus.primeDecoder({toc, 0xff, 0xfe});
-        check(ordinarySamples == totalSamples - 24, "Opus has a delayed tail after ordinary output");
-        check(SUCCEEDED(opus.eof()) && opus.queuedSamples() == 24 && opus.queuedBytes() == 24 * 2 * sizeof(float),
+        // The packet's duration is fixed by its TOC; how much of it the decoder
+        // holds back (24 samples with the current FFmpeg) is an implementation
+        // detail, so derive the tail instead of hard-coding it.
+        const unsigned tail = static_cast<unsigned>(totalSamples - ordinarySamples);
+        check(ordinarySamples > 0 && ordinarySamples < totalSamples, "Opus has a delayed tail after ordinary output");
+        check(SUCCEEDED(opus.eof()) && opus.queuedSamples() == tail && opus.queuedBytes() == tail * 2 * sizeof(float),
               "production EOF sends the delayed Opus samples to the output queue");
         check(opus.receiveStatus() == AVERROR_EOF, "decoder reaches EOF after draining");
-        check(SUCCEEDED(opus.eof()) && opus.queuedSamples() == 24, "repeated EOF does not duplicate delayed samples");
+        check(SUCCEEDED(opus.eof()) && opus.queuedSamples() == tail, "repeated EOF does not duplicate delayed samples");
         check(SUCCEEDED(opus.resetSegment()) && opus.queuedSamples() == 0, "seek/segment flush discards old output");
         check(opus.primeDecoder({toc, 0xff, 0xfe}) == ordinarySamples,
               "decoder accepts new input after draining and a segment flush");
-        check(SUCCEEDED(opus.eof()) && opus.queuedSamples() == 24, "new segment has its own delayed tail");
+        check(SUCCEEDED(opus.eof()) && opus.queuedSamples() == tail, "new segment has its own delayed tail");
     }
     {
         AudioTest pending(&hr);
