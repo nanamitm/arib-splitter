@@ -9,6 +9,10 @@ function Assert-True([bool]$Condition, [string]$Message) {
 function Invoke-Package([string]$Version, [switch]$Zip) {
     $arguments = @('-NoProfile', '-File', (Join-Path $fixture 'make_release_package.ps1'), '-Version', $Version)
     if (-not $Zip) { $arguments += '-NoZip' }
+    # Rejected versions write to stderr. Before PowerShell 7.2, redirected native
+    # stderr becomes an error record that 'Stop' turns into a terminating error,
+    # so judge the child only by its exit code.
+    $ErrorActionPreference = 'Continue'
     $script:packageOutput = & $shellPath @arguments 2>&1 | Out-String
     return $LASTEXITCODE
 }
