@@ -223,7 +223,15 @@ int wmain(int argc, wchar_t **argv)
         audio.applyPendingSelection();
         audio.checkDecoderSelection(true);
         std::atomic<bool> ok{true};
-        std::thread changes([&] {
+        struct ThreadJoiner
+        {
+            std::thread t;
+            ~ThreadJoiner()
+            {
+                if (t.joinable())
+                    t.join();
+            }
+        } changesGuard{std::thread([&] {
             for (int i = 0; i < 5000; ++i)
             {
                 if (FAILED(audio.SetDualMonoMode(i % 3)))
@@ -246,7 +254,7 @@ int wmain(int argc, wchar_t **argv)
                 }
                 CoTaskMemFree(name);
             }
-        });
+        })};
         for (int i = 0; i < 1000; ++i)
         {
             HRESULT h = audio.SetMediaType(PINDIR_INPUT, i % 2 ? &aac : &pcm);
@@ -260,7 +268,7 @@ int wmain(int argc, wchar_t **argv)
             // must not clear a newer request while applying an older snapshot.
             audio.checkDecoderSelection();
         }
-        changes.join();
+        changesGuard.t.join();
         check(ok, "concurrent mode changes and decoder reinitialization");
         check(SUCCEEDED(audio.SetMediaType(PINDIR_INPUT, &aac)), "initialize final AAC decoder");
         audio.checkDecoderSelection(true);

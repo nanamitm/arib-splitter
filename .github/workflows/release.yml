@@ -26,13 +26,21 @@ jobs:
       - name: Resolve version
         id: ver
         shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $v = "${{ github.ref_name }}" -replace '^v', ''
-          } elseif ("${{ inputs.version }}" -ne "") {
-            $v = "${{ inputs.version }}"
+          $ErrorActionPreference = "Stop"
+          if ($env:REF_TYPE -eq "tag") {
+            $v = $env:REF_NAME -replace '^v', ''
+          } elseif ($env:INPUT_VERSION -ne "") {
+            $v = $env:INPUT_VERSION
           } else {
             $v = (Get-Date -Format "yyyyMMdd")
+          }
+          if ($v -notmatch '\A[A-Za-z0-9][A-Za-z0-9._+-]*\z') {
+            throw "Invalid version string: $v"
           }
           "VERSION=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
@@ -71,6 +79,7 @@ jobs:
           # libz.a and libwinpthread.a so the DLLs don't depend on zlib1.dll
           # or libwinpthread-1.dll at runtime.
           rm -f /ucrt64/lib/libz.dll.a
+          rm -f /ucrt64/lib/libbz2.dll.a
           rm -f /ucrt64/lib/libwinpthread.dll.a
 
       - name: Build FFmpeg x64
@@ -125,12 +134,35 @@ jobs:
             }
           }
 
-          $ini = Get-Content -LiteralPath "settings\ARIBSplitter.ini" -Raw
-          if ($ini -notmatch '(?m)^DebugLogPath=\s*$') {
-            throw "Release INI must keep DebugLogPath empty by default."
+          $section = ""
+          $aribDebugLog = $null
+          $aribVerboseLog = $null
+          foreach ($rawLine in Get-Content -LiteralPath "settings\ARIBSplitter.ini") {
+            $line = $rawLine.Trim()
+            if ($line -match '^\[(.+)\]$') {
+              $section = $Matches[1].Trim()
+              continue
+            }
+            if ($line -match '^DebugLogPath=(.*)$') {
+              $val = $Matches[1].Trim()
+              if ($val -ne "") {
+                throw "Release INI must keep DebugLogPath empty (section [$section])."
+              }
+              if ($section -eq "ARIB") { $aribDebugLog = $val }
+            }
+            if ($line -match '^VerboseLog=(.*)$') {
+              $val = $Matches[1].Trim()
+              if ($val -ne "0") {
+                throw "Release INI must keep VerboseLog=0 (section [$section])."
+              }
+              if ($section -eq "ARIB") { $aribVerboseLog = $val }
+            }
           }
-          if ($ini -notmatch '(?m)^VerboseLog=0\s*$') {
-            throw "Release INI must keep VerboseLog=0 by default."
+          if ($null -eq $aribDebugLog) {
+            throw "Release INI [ARIB] section must define empty DebugLogPath."
+          }
+          if ($null -eq $aribVerboseLog) {
+            throw "Release INI [ARIB] section must define VerboseLog=0."
           }
 
       # ---------- Package ----------

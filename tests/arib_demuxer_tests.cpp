@@ -608,8 +608,12 @@ static std::vector<std::string> eventTexts(const std::vector<Event> &events)
     for (const auto &e : events)
     {
         size_t at = 0;
-        for (int field = 0; field < 8 && at != std::string::npos; ++field)
-            at = e.data.find(',', at) + 1;
+        for (int field = 0; field < 8; ++field)
+        {
+            const size_t comma = e.data.find(',', at);
+            check(comma != std::string::npos, "ASS event has 8 header fields");
+            at = comma + 1;
+        }
         texts.push_back(e.data.substr(at));
     }
     return texts;
@@ -1204,6 +1208,7 @@ int wmain(int argc, wchar_t **argv)
         check(dll != nullptr, "load built splitter");
         auto getClass = reinterpret_cast<HRESULT(STDAPICALLTYPE *)(REFCLSID, REFIID, void **)>(
             GetProcAddress(dll, "DllGetClassObject"));
+        check(getClass != nullptr, "DllGetClassObject");
         CLSID clsid;
         CLSIDFromString(L"{DB05F97C-F39C-417C-8011-33D093234F1A}", &clsid);
         CComPtr<IClassFactory> factory;

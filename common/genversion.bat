@@ -19,12 +19,17 @@ FOR /F "tokens=*" %%A IN ('"git describe --long --abbrev=5 HEAD"') DO (
   SET strFILE_VERSION=%%A
 )
 
-:: Split into tag, nb commits, hash
-FOR /F "tokens=1,2,3 delims=-" %%A IN ("%strFILE_VERSION%") DO (
-  SET nbMAJOR_PART=%%A
-  SET nbCOMMIT_PART=%%B
-  SET nbHASH_PART=%%C
+:: Split trailing -<commits>-g<hash> so hyphenated prerelease tags (e.g. v1.0.0-rc.1) work
+SET "tmpVER=%strFILE_VERSION%"
+:SPLIT_LOOP
+FOR /F "tokens=1* delims=-" %%A IN ("%tmpVER%") DO (
+  SET "prevPART=%lastPART%"
+  SET "lastPART=%%A"
+  SET "tmpVER=%%B"
 )
+IF DEFINED tmpVER GOTO SPLIT_LOOP
+IF DEFINED prevPART SET "nbCOMMIT_PART=%prevPART%"
+IF DEFINED lastPART SET "nbHASH_PART=%lastPART%"
 
 :: strip the "g" off the hash
 SET nbHASH_PART=%nbHASH_PART:~1%
