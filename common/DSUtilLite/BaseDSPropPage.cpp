@@ -177,7 +177,8 @@ HRESULT CBaseDSPropPage::ShowPropPageDialog(IBaseFilter *pFilter, HWND hwndOwner
         }
 
         // Clean up.
-        SafeRelease(&pFilterUnk);
+        if (pFilterUnk)
+            pFilterUnk->Release();
         CoTaskMemFree(caGUID.pElems);
     }
     if (SUCCEEDED(hrCo))

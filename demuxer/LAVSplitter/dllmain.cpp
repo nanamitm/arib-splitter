@@ -371,7 +371,7 @@ static HRESULT RegisterTsSourceFilters()
         chkbytes.push_back(signature);
     // Extension mappings are updated below without deleting their metadata.
     RegisterSourceFilter(__uuidof(CLAVSplitterSource), MEDIASUBTYPE_MPEG2_TRANSPORT,
-                         chkbytes, nullptr);
+                         chkbytes);
 
     HRESULT hr = S_OK;
     for (LPCWSTR ext : kTsExtensions)
