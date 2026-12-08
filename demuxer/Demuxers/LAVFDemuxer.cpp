@@ -70,13 +70,32 @@ extern "C"
 // Fill iniPath with the path of the DLL with extension replaced by ".ini".
 void AribGetIniPath(WCHAR *iniPath, DWORD size)
 {
+    if (!iniPath || size == 0)
+        return;
+    iniPath[0] = L'\0';
     HMODULE hMod = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&AribGetIniPath), &hMod);
-    if (!GetModuleFileNameW(hMod, iniPath, size)) { iniPath[0] = L'\0'; return; }
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&AribGetIniPath), &hMod))
+        return;
+    DWORD len = GetModuleFileNameW(hMod, iniPath, size);
+    if (len == 0 || len >= size)
+    {
+        iniPath[0] = L'\0';
+        return;
+    }
+    WCHAR *slash = wcsrchr(iniPath, L'\\');
+    WCHAR *fslash = wcsrchr(iniPath, L'/');
+    WCHAR *nameStart = (slash && fslash) ? (slash > fslash ? slash : fslash) : (slash ? slash : fslash);
     WCHAR *dot = wcsrchr(iniPath, L'.');
-    if (dot) wcscpy_s(dot, size - (DWORD)(dot - iniPath), L".ini");
+    if (dot && (!nameStart || dot > nameStart))
+    {
+        size_t avail = (size_t)size - (size_t)(dot - iniPath);
+        if (avail >= 5)
+            wcscpy_s(dot, avail, L".ini");
+        else
+            iniPath[0] = L'\0';
+    }
 }
 
 static void GetAribIniPath(WCHAR *iniPath, DWORD size)
@@ -93,10 +112,27 @@ std::string AribBuildASSScriptHeader()
 
     WCHAR fontW[256] = {};
     GetPrivateProfileStringW(L"ARIB", L"FontName", L"MS Gothic", fontW, _countof(fontW), iniPath);
-    char fontA[256] = {};
-    WideCharToMultiByte(CP_UTF8, 0, fontW, -1, fontA, _countof(fontA), nullptr, nullptr);
+    char fontA[1024] = {};
+    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, fontW, -1, fontA, (int)sizeof(fontA), nullptr, nullptr);
+    if (utf8Len <= 1)
+    {
+        strcpy_s(fontA, sizeof(fontA), "MS Gothic");
+    }
+    else
+    {
+        fontA[sizeof(fontA) - 1] = '\0';
+        char *dst = fontA;
+        for (const char *src = fontA; *src; ++src)
+        {
+            if (*src != ',' && *src != '{' && *src != '}' && *src != '\r' && *src != '\n')
+                *dst++ = *src;
+        }
+        *dst = '\0';
+        if (fontA[0] == '\0')
+            strcpy_s(fontA, sizeof(fontA), "MS Gothic");
+    }
 
-    char styleLine[512];
+    char styleLine[1280];
     snprintf(styleLine, sizeof(styleLine),
              "Style: Default,%s,64,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
              "0,0,0,0,100,100,0,0,1,0,0,2,20,20,20,1\r\n", fontA);
@@ -351,7 +387,7 @@ void CLAVFDemuxer::FlushAribPendingPackets(bool keepAV)
     DropAribPendingCaption();
     if (!keepAV)
     {
-        m_aribLatestAVTime = 0;
+        m_aribLatestAVTime = Packet::INVALID_TIME;
         m_aribAVDiscontinuity = false;
     }
     m_aribCaptionLead.clear();
@@ -735,7 +771,9 @@ bool AribGlyphAdvancesOneEm(const std::string &fontName, const char *u8str)
     if (cp < 0x10000 && GetStringTypeW(CT_CTYPE3, &wc, 1, &type) && (type & C3_NONSPACING))
         return false;
 
-    static AribFontMetrics metrics;
+    // Intentionally leaked on process exit to avoid releasing DirectWrite COM
+    // objects under the OS loader lock during DLL_PROCESS_DETACH.
+    static AribFontMetrics *metrics = new AribFontMetrics();
     std::wstring family = L"MS Gothic";
     if (!fontName.empty())
     {
@@ -746,7 +784,7 @@ bool AribGlyphAdvancesOneEm(const std::string &fontName, const char *u8str)
             MultiByteToWideChar(CP_UTF8, 0, fontName.c_str(), -1, &family[0], len);
         }
     }
-    int oneEm = metrics.AdvancesOneEm(family, cp);
+    int oneEm = metrics->AdvancesOneEm(family, cp);
     return oneEm < 0 ? IsUnicodeFixedFullwidthGlyph(cp) : oneEm != 0;
 }
 
@@ -974,8 +1012,9 @@ REFERENCE_TIME CLAVFDemuxer::AribCommitTime(int pendingKey, REFERENCE_TIME now)
             (packet->stream_index == m_dActiveStreams[video] || packet->stream_index == m_dActiveStreams[audio]))
         {
             // Do not use a subtitle on another timeline to bound this one.
-            if (_abs64(rt - m_aribLatestAVTime) > kAribTimestampDiscontinuity ||
-                rt >= m_aribLatestAVTime + kAribReadAheadDuration)
+            if (m_aribLatestAVTime != Packet::INVALID_TIME &&
+                (_abs64(rt - m_aribLatestAVTime) > kAribTimestampDiscontinuity ||
+                 rt >= m_aribLatestAVTime + kAribReadAheadDuration))
                 break;
         }
     }
@@ -1063,7 +1102,7 @@ void CLAVFDemuxer::DrainAribPendingCaptions(REFERENCE_TIME endTime, REFERENCE_TI
         const REFERENCE_TIME delay = m_aribPendingDelay[key];
         // Subtitle PES can cross a program boundary before the A/V streams do.
         // Such a caption belongs to the new clock; leave it pending for that clock.
-        if (pending && nextAVTime != Packet::INVALID_TIME &&
+        if (pending && endTime != Packet::INVALID_TIME && nextAVTime != Packet::INVALID_TIME &&
             _abs64(pending->rtStart - delay - endTime) > kAribTimestampDiscontinuity &&
             _abs64(pending->rtStart - delay - nextAVTime) <= kAribTimestampDiscontinuity)
         {
@@ -1073,7 +1112,7 @@ void CLAVFDemuxer::DrainAribPendingCaptions(REFERENCE_TIME endTime, REFERENCE_TI
         it = m_aribPendingPackets.erase(it);
         auto &extras = m_aribPendingExtras[key];
         REFERENCE_TIME stop =
-            (endTime <= 0) ? (pending ? pending->rtStop : 0) : endTime + delay;
+            (endTime == Packet::INVALID_TIME) ? (pending ? pending->rtStop : 0) : endTime + delay;
         if (pending && m_aribPendingExplicit.count(key))
             stop = (std::min)(stop, pending->rtStop);
 
@@ -1643,7 +1682,7 @@ static std::vector<ASSEvent> BuildASSFromCaption(const aribcc_caption_t &caption
     for (size_t ri = 0; ri < regions.size();)
     {
         const AribASSRegion &head = regions[ri];
-        if (head.blank)
+        if (head.blank || head.glyph.empty())
         {
             ri++;
             continue;
@@ -1659,7 +1698,7 @@ static std::vector<ASSEvent> BuildASSFromCaption(const aribcc_caption_t &caption
             for (; runEnd < regions.size(); runEnd++)
             {
                 const AribASSRegion &next = regions[runEnd];
-                if (next.blank || !next.mergeable || next.isVertical ||
+                if (next.blank || next.glyph.empty() || !next.mergeable || next.isVertical ||
                     next.isRuby != head.isRuby || next.y != head.y ||
                     std::abs(next.textY - head.textY) >= 0.5 ||
                     next.style != head.style)
@@ -3183,8 +3222,14 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
     {
         DbgLog((LOG_TRACE, 10, L"::GetNextPacket(): End of File reached"));
         // Container duration is not a timestamp on the new clock after a reset.
-        DrainAribPendingCaptions(m_aribAVDiscontinuity ? m_aribLatestAVTime :
-                                 (std::max)(m_aribLatestAVTime, GetDuration()));
+        REFERENCE_TIME eofEnd = m_aribLatestAVTime;
+        if (!m_aribAVDiscontinuity)
+        {
+            const REFERENCE_TIME dur = GetDuration();
+            if (dur >= 0)
+                eofEnd = (eofEnd == Packet::INVALID_TIME) ? dur : (std::max)(eofEnd, dur);
+        }
+        DrainAribPendingCaptions(eofEnd);
         if (!m_aribRegionQueue.empty())
         {
             *ppPacket = m_aribRegionQueue.front();
@@ -3403,6 +3448,7 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
             pPacket->rtStop += (duration > 0 || stream->codecpar->codec_id == AV_CODEC_ID_TRUEHD) ? duration : 1;
         }
 
+        bool aribDelivered = false;
         if (stream->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE)
         {
             ARIB_LOG("[ARIB] subtitle pkt: stream=%d codec_id=%d size=%d\n",
@@ -3439,7 +3485,7 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
                     ARIB_LOG("[ARIB] first3: %02X %02X %02X\n",
                              rawData[0], rawData[1], rawData[2]);
 
-                if (rt != Packet::INVALID_TIME && m_aribLatestAVTime > 0)
+                if (rt != Packet::INVALID_TIME && m_aribLatestAVTime != Packet::INVALID_TIME)
                 {
                     REFERENCE_TIME &lead = m_aribCaptionLead[pendingKey];
                     lead = (std::max)(lead, m_aribLatestAVTime - rt);
@@ -3450,7 +3496,7 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
                 {
                     int64_t pts_ms = (rt != Packet::INVALID_TIME) ? (rt / 10000LL) : ARIBCC_PTS_NOPTS;
 
-                    aribcc_caption_t caption;
+                    aribcc_caption_t caption = {};
                     aribcc_decode_status_t status = aribcc_decoder_decode(
                         dec, rawData, (size_t)dataSize, pts_ms, &caption);
 
@@ -3470,7 +3516,7 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
                         // leave the stream stuck at a nonsense timestamp.
                         if (pPacket->rtStart == Packet::INVALID_TIME)
                         {
-                            if (m_aribLatestAVTime <= 0)
+                            if (m_aribLatestAVTime == Packet::INVALID_TIME)
                             {
                                 ARIB_LOG("[ARIB] caption without timestamp and without A/V clock, skipped\n");
                                 aribcc_caption_cleanup(&caption);
@@ -3525,7 +3571,7 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
                             // reset too. Finish the old caption on the old clock,
                             // rather than deleting it (backward jump) or extending
                             // it through the timestamp gap (forward jump).
-                            if (m_aribLatestAVTime > 0 &&
+                            if (m_aribLatestAVTime != Packet::INVALID_TIME &&
                                 _abs64(newStart - m_aribLatestAVTime) > kAribTimestampDiscontinuity &&
                                 _abs64(oldStart - m_aribLatestAVTime) <=
                                     kAribTimestampDiscontinuity + kAribCaptionCommitGuard)
@@ -3585,6 +3631,8 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
                                 std::string payload = roPrefix + ev.payload;
                                 pPacket->StreamId = outputStreamId;
                                 pPacket->rtStop = rtNewStop;
+                                pPacket->bSyncPoint = (pkt.flags & AV_PKT_FLAG_KEY) ? TRUE : FALSE;
+                                pPacket->bDiscontinuity = (!m_pBluRay && (pkt.flags & AV_PKT_FLAG_CORRUPT)) ? TRUE : FALSE;
                                 pPacket->SetData(payload.c_str(), (int)payload.size());
                                 pPacket->dwFlags |= LAV_PACKET_PARSED;
                             }
@@ -3603,7 +3651,7 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
                                 rPkt->rtStop  = pPacket->rtStop;
                                 // Another dialogue line of the same caption at the
                                 // same time, not a break in the stream.
-                                rPkt->bDiscontinuity = pPacket->bDiscontinuity;
+                                rPkt->bDiscontinuity = FALSE;
                                 rPkt->bSyncPoint = pPacket->bSyncPoint;
                                 rPkt->dwFlags = LAV_PACKET_PARSED;
                                 LONG ro = NextAribReadOrder();
@@ -3625,6 +3673,7 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
                         if (toDeliver)
                         {
                             pPacket = toDeliver;
+                            aribDelivered = true;
                         }
                         else if (!pPacket)
                         {
@@ -3638,13 +3687,13 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
                         // No caption in this packet. An indefinite one may still be
                         // waiting for its stop time; hand it over once its interval
                         // has gone by so it does not end with that interval.
-                        aribcc_caption_cleanup(&caption);
                         Packet *resend = ResendAribPendingCaption(pendingKey, rt);
                         SAFE_DELETE(pPacket);
                         if (!resend)
                             return S_FALSE;
                         pPacket = resend;
                         pPacket->StreamId = outputStreamId;
+                        aribDelivered = true;
                     }
                 }
                 else
@@ -3695,19 +3744,22 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
             data[id_size + 2 + settings_size + 1] = '\n';
         }
 
-        // Update extradata and send new mediatype, when required
-        size_t sidedata_size = 0;
-        uint8_t *sidedata = av_packet_get_side_data(&pkt, AV_PKT_DATA_NEW_EXTRADATA, &sidedata_size);
-        size_t paramchange_size = 0;
-        uint8_t *paramchange = av_packet_get_side_data(&pkt, AV_PKT_DATA_PARAM_CHANGE, &paramchange_size);
-        if ((sidedata && sidedata_size) || (paramchange && paramchange_size))
+        if (!aribDelivered)
         {
-            CreatePacketMediaType(pPacket, stream->codecpar->codec_id, sidedata, (int)sidedata_size, paramchange,
-                                  (int)paramchange_size);
-        }
+            // Update extradata and send new mediatype, when required
+            size_t sidedata_size = 0;
+            uint8_t *sidedata = av_packet_get_side_data(&pkt, AV_PKT_DATA_NEW_EXTRADATA, &sidedata_size);
+            size_t paramchange_size = 0;
+            uint8_t *paramchange = av_packet_get_side_data(&pkt, AV_PKT_DATA_PARAM_CHANGE, &paramchange_size);
+            if ((sidedata && sidedata_size) || (paramchange && paramchange_size))
+            {
+                CreatePacketMediaType(pPacket, stream->codecpar->codec_id, sidedata, (int)sidedata_size, paramchange,
+                                      (int)paramchange_size);
+            }
 
-        pPacket->bSyncPoint = pkt.flags & AV_PKT_FLAG_KEY;
-        pPacket->bDiscontinuity = !m_pBluRay && (pkt.flags & AV_PKT_FLAG_CORRUPT);
+            pPacket->bSyncPoint = pkt.flags & AV_PKT_FLAG_KEY;
+            pPacket->bDiscontinuity = !m_pBluRay && (pkt.flags & AV_PKT_FLAG_CORRUPT);
+        }
 #ifdef DEBUG
         if (pkt.flags & AV_PKT_FLAG_CORRUPT)
             DbgLog((LOG_TRACE, 10, L"::GetNextPacket() - Signaling Discontinuinty because of corrupt package"));
@@ -3783,8 +3835,11 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
     {
         if (pPacket->rtStop != Packet::INVALID_TIME)
         {
-            if (m_aribLatestAVTime > 0 &&
-                _abs64(pPacket->rtStop - m_aribLatestAVTime) > kAribTimestampDiscontinuity)
+            if (m_aribLatestAVTime == Packet::INVALID_TIME)
+            {
+                m_aribLatestAVTime = pPacket->rtStop;
+            }
+            else if (_abs64(pPacket->rtStop - m_aribLatestAVTime) > kAribTimestampDiscontinuity)
             {
                 // A/V moved to a new timeline. Hand over the pending captions up
                 // to where A/V got on the old one, and restart the clock and the
@@ -3804,6 +3859,7 @@ STDMETHODIMP CLAVFDemuxer::GetNextPacket(Packet **ppPacket)
         // Advance every pending caption, including indefinite ones, without
         // depending on another subtitle PES. Resend may erase the current key.
         // Return the complete subtitle batch before the triggering A/V packet.
+        if (m_aribLatestAVTime != Packet::INVALID_TIME)
         for (auto it = m_aribPendingPackets.begin(); it != m_aribPendingPackets.end();)
         {
             const int key = it->first;
@@ -4461,7 +4517,9 @@ STDMETHODIMP_(BOOL) CLAVFDemuxer::GetTrackInfo(UINT aTrackIdx, struct TrackEleme
     pStructureToFill->Size = sizeof(*pStructureToFill);
 
     const stream *st = GetStreamFromTotalIdx(aTrackIdx);
-    if (!st || st->pid < 0 || (st->pid >= m_avFormat->nb_streams && !(st->pid == FORCED_SUBTITLE_PID)))
+    if (!st || (st->pid >= m_avFormat->nb_streams &&
+                st->pid != FORCED_SUBTITLE_PID &&
+                st->pid != LATE_ARIB_SUBTITLE_PID))
         return FALSE;
 
     if (st->pid == FORCED_SUBTITLE_PID)
