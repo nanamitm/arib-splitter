@@ -162,23 +162,24 @@ int ReadBE16(const uint8_t *p)
 // hh mm ss in BCD, or -1 if any digit is not one (all ones means undefined).
 int64_t ReadBCDTime(const uint8_t *p)
 {
-    int64_t seconds = 0;
-    const int scale[3] = {3600, 60, 1};
+    int parts[3];
     for (int i = 0; i < 3; ++i)
     {
         const int hi = p[i] >> 4, lo = p[i] & 0x0F;
         if (hi > 9 || lo > 9)
             return -1;
-        seconds += (hi * 10 + lo) * scale[i];
+        parts[i] = hi * 10 + lo;
     }
-    return seconds;
+    if (parts[1] >= 60 || parts[2] >= 60)
+        return -1;
+    return (int64_t)parts[0] * 3600 + parts[1] * 60 + parts[2];
 }
 
 // MJD date and BCD time of day, as used by the EIT and the TOT.
 int64_t ReadMJDTime(const uint8_t *p)
 {
     const int64_t time = ReadBCDTime(p + 2);
-    if (time < 0)
+    if (time < 0 || time >= 86400)
         return -1;
     return ReadBE16(p) * 86400LL + time;
 }
@@ -423,6 +424,8 @@ bool AribParseEITAudioComponents(const uint8_t *section, size_t size, int servic
 
 const AribAudioComponent *AribEITAudio::Find(int sectionNumber, int componentTag) const
 {
+    if (sectionNumber < 0 || sectionNumber > 1)
+        return nullptr;
     for (const auto &c : events[sectionNumber].audio)
         if (c.componentTag == componentTag)
             return &c;
@@ -434,11 +437,24 @@ bool AribParseTOT(const uint8_t *section, size_t size, AribEITAudio &eit)
     // table_id, section_length, JST_time; the TOT adds descriptors and a CRC.
     if (size < 8 || (section[0] != 0x73 && section[0] != 0x70))
         return false;
+    // section_syntax_indicator must be 0 for both TDT and TOT.
+    if (section[1] & 0x80)
+        return false;
     const size_t sectionLength = ((section[1] & 0x0F) << 8) | section[2];
-    if (sectionLength < 5 || sectionLength + 3 > size)
+    if (sectionLength + 3 > size)
         return false;
-    if (section[0] == 0x73 && av_crc(av_crc_get_table(AV_CRC_32_IEEE), UINT32_MAX, section, sectionLength + 3) != 0)
-        return false;
+    if (section[0] == 0x70)
+    {
+        if (sectionLength != 5)
+            return false;
+    }
+    else
+    {
+        if (sectionLength < 11)
+            return false;
+        if (av_crc(av_crc_get_table(AV_CRC_32_IEEE), UINT32_MAX, section, sectionLength + 3) != 0)
+            return false;
+    }
     const int64_t time = ReadMJDTime(section + 3);
     if (time < 0)
         return false;
@@ -581,6 +597,14 @@ struct AribSectionReader
 
     template <typename F> void Packet(const uint8_t *p, F &&onSection)
     {
+        if (p[1] & 0x80) // transport_error_indicator
+        {
+            section.clear();
+            lastCC = -1;
+            return;
+        }
+        if (p[3] & 0xC0) // transport_scrambling_control
+            return;
         const bool unitStart = (p[1] & 0x40) != 0;
         const int afc = (p[3] >> 4) & 0x03;
         const int cc = p[3] & 0x0F;
@@ -695,14 +719,26 @@ bool AribScanEIT(AVIOContext *pb, int serviceId, AribEITAudio &eit)
                 }
             }
             if (!packetSize)
+            {
+                const size_t keep = 2 * 204;
+                if (data.size() > keep)
+                    pos = data.size() - keep;
                 continue;
+            }
         }
         while (pos + 188 <= data.size())
         {
             const uint8_t *p = data.data() + pos;
             if (p[0] != 0x47)
             {
-                ++pos; // lost sync, look for the next sync byte
+                const ptrdiff_t resync = FindTSSync(data, pos + 1, packetSize);
+                if (resync < 0)
+                {
+                    const size_t keep = (size_t)2 * packetSize;
+                    pos = (data.size() > keep) ? (data.size() - keep) : data.size();
+                    break;
+                }
+                pos = (size_t)resync;
                 continue;
             }
             const int pid = ((p[1] & 0x1F) << 8) | p[2];
