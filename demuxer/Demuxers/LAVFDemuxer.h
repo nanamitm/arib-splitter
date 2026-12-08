@@ -283,7 +283,7 @@ class CLAVFDemuxer
     std::map<int, Packet *> m_aribPendingPackets;
     std::map<int, REFERENCE_TIME> m_aribPendingDelay;
     std::set<int> m_aribPendingExplicit;
-    REFERENCE_TIME m_aribLatestAVTime = 0;
+    REFERENCE_TIME m_aribLatestAVTime = Packet::INVALID_TIME;
     bool m_aribAVDiscontinuity = false;
     // Largest amount the A/V read position has led a caption PES, per pending key.
     std::map<int, REFERENCE_TIME> m_aribCaptionLead;
