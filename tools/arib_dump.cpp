@@ -85,8 +85,8 @@ int wmain(int argc, wchar_t **argv)
 
         CCritSec lock;
         CComPtr<CLAVFDemuxer> demuxer;
-        demuxer.Attach(new CLAVFDemuxer(&lock, settings));
-        demuxer->AddRef();
+        // CUnknown starts at a zero reference count; assignment takes the first one.
+        demuxer = new CLAVFDemuxer(&lock, settings);
         check(SUCCEEDED(demuxer->Open(argv[2])), "open input");
 
         // Select the first stream of each type, as a player would by default.
