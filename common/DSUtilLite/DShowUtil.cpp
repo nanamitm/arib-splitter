@@ -171,30 +171,31 @@ BOOL FilterInGraphWithInputSubtype(const GUID &clsid, IFilterGraph *pFG, const G
     if (pFilter)
     {
         IEnumPins *pPinEnum = nullptr;
-        pFilter->EnumPins(&pPinEnum);
-        IPin *pPin = nullptr;
-        while ((S_OK == pPinEnum->Next(1, &pPin, nullptr)) && pPin)
+        if (SUCCEEDED(pFilter->EnumPins(&pPinEnum)) && pPinEnum)
         {
-            PIN_DIRECTION dir;
-            pPin->QueryDirection(&dir);
-            if (dir == PINDIR_INPUT)
+            IPin *pPin = nullptr;
+            while ((S_OK == pPinEnum->Next(1, &pPin, nullptr)) && pPin)
             {
-                AM_MEDIA_TYPE mt;
-                pPin->ConnectionMediaType(&mt);
-
-                if (mt.subtype == clsidSubtype)
+                PIN_DIRECTION dir;
+                if (SUCCEEDED(pPin->QueryDirection(&dir)) && dir == PINDIR_INPUT)
                 {
-                    bFound = TRUE;
+                    AM_MEDIA_TYPE mt = {};
+                    if (SUCCEEDED(pPin->ConnectionMediaType(&mt)))
+                    {
+                        if (mt.subtype == clsidSubtype)
+                        {
+                            bFound = TRUE;
+                        }
+                        FreeMediaType(mt);
+                    }
                 }
-                FreeMediaType(mt);
+                SafeRelease(&pPin);
+
+                if (bFound)
+                    break;
             }
-            SafeRelease(&pPin);
-
-            if (bFound)
-                break;
+            SafeRelease(&pPinEnum);
         }
-
-        SafeRelease(&pPinEnum);
         SafeRelease(&pFilter);
     }
 
@@ -490,6 +491,8 @@ HRESULT FindFilterSafe(IPin *pPin, const GUID &guid, IBaseFilter **ppFilter, BOO
     {
         IBaseFilter *pFilter = GetFilterFromPin(pOtherPin);
         SafeRelease(&pOtherPin);
+        if (!pFilter)
+            return E_NOINTERFACE;
 
         HRESULT hrFilter = E_NOINTERFACE;
         CLSID filterGUID;
@@ -498,31 +501,33 @@ HRESULT FindFilterSafe(IPin *pPin, const GUID &guid, IBaseFilter **ppFilter, BOO
             if (filterGUID == guid)
             {
                 *ppFilter = pFilter;
+                pFilter = nullptr;
                 hrFilter = S_OK;
             }
             else
             {
                 IEnumPins *pPinEnum = nullptr;
-                pFilter->EnumPins(&pPinEnum);
-
-                HRESULT hrPin = E_FAIL;
-                for (IPin *pOtherPin2 = nullptr; pPinEnum->Next(1, &pOtherPin2, 0) == S_OK; pOtherPin2 = nullptr)
+                if (SUCCEEDED(pFilter->EnumPins(&pPinEnum)) && pPinEnum)
                 {
-                    PIN_DIRECTION pinDir;
-                    pOtherPin2->QueryDirection(&pinDir);
-                    if (dir == pinDir)
+                    HRESULT hrPin = E_FAIL;
+                    for (IPin *pOtherPin2 = nullptr; pPinEnum->Next(1, &pOtherPin2, 0) == S_OK; pOtherPin2 = nullptr)
                     {
-                        hrPin = FindFilterSafe(pOtherPin2, guid, ppFilter);
+                        PIN_DIRECTION pinDir;
+                        pOtherPin2->QueryDirection(&pinDir);
+                        if (dir == pinDir)
+                        {
+                            hrPin = FindFilterSafe(pOtherPin2, guid, ppFilter);
+                        }
+                        SafeRelease(&pOtherPin2);
+                        if (SUCCEEDED(hrPin))
+                            break;
                     }
-                    SafeRelease(&pOtherPin2);
-                    if (SUCCEEDED(hrPin))
-                        break;
+                    hrFilter = hrPin;
+                    SafeRelease(&pPinEnum);
                 }
-                hrFilter = hrPin;
-                SafeRelease(&pPinEnum);
-                SafeRelease(&pFilter);
             }
         }
+        SafeRelease(&pFilter);
 
         if (SUCCEEDED(hrFilter))
         {
@@ -791,19 +796,32 @@ void getExtraData(const AM_MEDIA_TYPE &mt, BYTE *extra, size_t *extralen)
 
 void getExtraData(const BYTE *format, const GUID *formattype, const size_t formatlen, BYTE *extra, size_t *extralen)
 {
+    if (!format || !formattype)
+    {
+        if (extralen)
+            *extralen = 0;
+        return;
+    }
     const BYTE *extraposition = nullptr;
     size_t extralength = 0;
     if (*formattype == FORMAT_WaveFormatEx)
     {
-        WAVEFORMATEX *wfex = (WAVEFORMATEX *)format;
-        extraposition = format + sizeof(WAVEFORMATEX);
-        // Protected against over-reads
-        extralength = formatlen - sizeof(WAVEFORMATEX);
+        if (formatlen >= sizeof(WAVEFORMATEX))
+        {
+            extraposition = format + sizeof(WAVEFORMATEX);
+            // Protected against over-reads
+            extralength = formatlen - sizeof(WAVEFORMATEX);
+        }
     }
     else if (*formattype == FORMAT_VorbisFormat2)
     {
+        if (formatlen < sizeof(VORBISFORMAT2))
+        {
+            if (extralen)
+                *extralen = 0;
+            return;
+        }
         VORBISFORMAT2 *vf2 = (VORBISFORMAT2 *)format;
-        BYTE *start = nullptr, *end = nullptr;
         unsigned offset = 1;
         if (extra)
         {
@@ -814,11 +832,10 @@ void getExtraData(const BYTE *format, const GUID *formattype, const size_t forma
         }
         else
         {
-            BYTE dummy[100];
-            offset += lav_xiphlacing(dummy, vf2->HeaderSize[0]);
-            offset += lav_xiphlacing(dummy, vf2->HeaderSize[1]);
+            offset += (vf2->HeaderSize[0] / 255) + 1;
+            offset += (vf2->HeaderSize[1] / 255) + 1;
         }
-        extralength = vf2->HeaderSize[0] + vf2->HeaderSize[1] + vf2->HeaderSize[2];
+        extralength = (size_t)vf2->HeaderSize[0] + (size_t)vf2->HeaderSize[1] + (size_t)vf2->HeaderSize[2];
         extralength = min(extralength, formatlen - sizeof(VORBISFORMAT2));
 
         if (extra && extralength)
@@ -830,34 +847,54 @@ void getExtraData(const BYTE *format, const GUID *formattype, const size_t forma
     }
     else if (*formattype == FORMAT_VideoInfo)
     {
-        extraposition = format + sizeof(VIDEOINFOHEADER);
-        extralength = formatlen - sizeof(VIDEOINFOHEADER);
+        if (formatlen >= sizeof(VIDEOINFOHEADER))
+        {
+            extraposition = format + sizeof(VIDEOINFOHEADER);
+            extralength = formatlen - sizeof(VIDEOINFOHEADER);
+        }
     }
     else if (*formattype == FORMAT_VideoInfo2)
     {
-        extraposition = format + sizeof(VIDEOINFOHEADER2);
-        extralength = formatlen - sizeof(VIDEOINFOHEADER2);
+        if (formatlen >= sizeof(VIDEOINFOHEADER2))
+        {
+            extraposition = format + sizeof(VIDEOINFOHEADER2);
+            extralength = formatlen - sizeof(VIDEOINFOHEADER2);
+        }
     }
     else if (*formattype == FORMAT_MPEGVideo)
     {
-        MPEG1VIDEOINFO *mp1vi = (MPEG1VIDEOINFO *)format;
-        extraposition = (BYTE *)mp1vi->bSequenceHeader;
-        extralength = min(mp1vi->cbSequenceHeader, formatlen - FIELD_OFFSET(MPEG1VIDEOINFO, bSequenceHeader[0]));
+        const size_t hdrOff = FIELD_OFFSET(MPEG1VIDEOINFO, bSequenceHeader[0]);
+        if (formatlen >= hdrOff)
+        {
+            MPEG1VIDEOINFO *mp1vi = (MPEG1VIDEOINFO *)format;
+            extraposition = (BYTE *)mp1vi->bSequenceHeader;
+            extralength = min((size_t)mp1vi->cbSequenceHeader, formatlen - hdrOff);
+        }
     }
     else if (*formattype == FORMAT_MPEG2Video)
     {
-        MPEG2VIDEOINFO *mp2vi = (MPEG2VIDEOINFO *)format;
-        extraposition = (BYTE *)mp2vi->dwSequenceHeader;
-        extralength = min(mp2vi->cbSequenceHeader, formatlen - FIELD_OFFSET(MPEG2VIDEOINFO, dwSequenceHeader[0]));
+        const size_t hdrOff = FIELD_OFFSET(MPEG2VIDEOINFO, dwSequenceHeader[0]);
+        if (formatlen >= hdrOff)
+        {
+            MPEG2VIDEOINFO *mp2vi = (MPEG2VIDEOINFO *)format;
+            extraposition = (BYTE *)mp2vi->dwSequenceHeader;
+            extralength = min((size_t)mp2vi->cbSequenceHeader, formatlen - hdrOff);
+        }
     }
     else if (*formattype == FORMAT_SubtitleInfo)
     {
-        SUBTITLEINFO *sub = (SUBTITLEINFO *)format;
-        extraposition = format + sub->dwOffset;
-        extralength = formatlen - sub->dwOffset;
+        if (formatlen >= sizeof(SUBTITLEINFO))
+        {
+            SUBTITLEINFO *sub = (SUBTITLEINFO *)format;
+            if (sub->dwOffset <= formatlen)
+            {
+                extraposition = format + sub->dwOffset;
+                extralength = formatlen - sub->dwOffset;
+            }
+        }
     }
 
-    if (extra && extralength)
+    if (extra && extraposition && extralength)
         memcpy(extra, extraposition, extralength);
     if (extralen)
         *extralen = extralength;

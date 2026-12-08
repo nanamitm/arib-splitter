@@ -91,21 +91,28 @@ std::wstring CRegistry::ReadString(LPCTSTR pszKey, HRESULT &hr)
         return result;
     }
 
-    lRet = RegQueryValueEx(*m_key, pszKey, nullptr, nullptr, nullptr, &dwSize);
+    DWORD dwType = 0;
+    lRet = RegQueryValueEx(*m_key, pszKey, nullptr, &dwType, nullptr, &dwSize);
 
-    if (lRet == ERROR_SUCCESS)
+    if (lRet == ERROR_SUCCESS && (dwType == REG_SZ || dwType == REG_EXPAND_SZ))
     {
-        // Alloc Buffer to fit the data, plus a terminator in case the stored string lacks one
-        WCHAR *buffer = (WCHAR *)CoTaskMemAlloc(dwSize + sizeof(WCHAR));
+        // Alloc Buffer to fit the data, plus an aligned terminator in case the stored string lacks one
+        const size_t allocSize = (size_t)dwSize + sizeof(WCHAR) * 2;
+        WCHAR *buffer = (WCHAR *)CoTaskMemAlloc(allocSize);
         if (!buffer)
         {
             hr = E_OUTOFMEMORY;
             return result;
         }
-        memset(buffer, 0, dwSize + sizeof(WCHAR));
-        lRet = RegQueryValueEx(*m_key, pszKey, nullptr, nullptr, (LPBYTE)buffer, &dwSize);
-        result = std::wstring(buffer);
+        memset(buffer, 0, allocSize);
+        lRet = RegQueryValueEx(*m_key, pszKey, nullptr, &dwType, (LPBYTE)buffer, &dwSize);
+        if (lRet == ERROR_SUCCESS)
+            result = std::wstring(buffer);
         CoTaskMemFree(buffer);
+    }
+    else if (lRet == ERROR_SUCCESS)
+    {
+        lRet = ERROR_INVALID_DATATYPE;
     }
 
     if (lRet != ERROR_SUCCESS)

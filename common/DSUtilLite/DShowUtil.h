@@ -106,7 +106,7 @@ void split(const std::string &text, const std::string &separators, std::list<std
 
 // Filter Registration
 extern void RegisterSourceFilter(const CLSID &clsid, const GUID &subtype2, LPCWSTR chkbytes, ...);
-extern void RegisterSourceFilter(const CLSID &clsid, const GUID &subtype2, std::list<LPCWSTR> chkbytes, ...);
+extern void RegisterSourceFilter(const CLSID &clsid, const GUID &subtype2, const std::list<LPCWSTR> &chkbytes, const std::list<LPCWSTR> &extensions = {});
 extern void UnRegisterSourceFilter(const GUID &subtype);
 
 extern void RegisterProtocolSourceFilter(const CLSID &clsid, LPCWSTR protocol);

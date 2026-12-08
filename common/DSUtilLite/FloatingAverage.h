@@ -26,6 +26,8 @@ template <class T> class FloatingAverage
 {
   public:
     FloatingAverage(unsigned int iNumSamples = 10) { SetNumSamples(iNumSamples); }
+    FloatingAverage(const FloatingAverage &) = delete;
+    FloatingAverage &operator=(const FloatingAverage &) = delete;
 
     ~FloatingAverage() { free(m_Samples); }
 
@@ -33,16 +35,23 @@ template <class T> class FloatingAverage
     {
         if (iNumSamples > m_NumSamplesAlloc)
         {
-            m_Samples = (T *)realloc(m_Samples, iNumSamples * sizeof(T));
+            T *pNew = (T *)realloc(m_Samples, (size_t)iNumSamples * sizeof(T));
+            if (!pNew)
+                return;
+            m_Samples = pNew;
             m_NumSamplesAlloc = iNumSamples;
         }
         if (iNumSamples > m_NumSamples)
             memset(m_Samples + m_NumSamples, 0, sizeof(T) * (iNumSamples - m_NumSamples));
         m_NumSamples = iNumSamples;
+        if (m_CurrentSample >= m_NumSamples)
+            m_CurrentSample = 0;
     }
 
     void Sample(T fSample)
     {
+        if (m_NumSamples == 0 || !m_Samples)
+            return;
         m_Samples[m_CurrentSample] = fSample;
         if (++m_CurrentSample >= m_NumSamples)
         {
@@ -52,6 +61,8 @@ template <class T> class FloatingAverage
 
     T Average() const
     {
+        if (m_NumSamples == 0 || !m_Samples)
+            return 0;
         T fAverage = 0;
         for (unsigned int i = 0; i < m_NumSamples; ++i)
         {
@@ -62,6 +73,8 @@ template <class T> class FloatingAverage
 
     T Minimum() const
     {
+        if (m_NumSamples == 0 || !m_Samples)
+            return 0;
         T min = m_Samples[0];
         for (unsigned int i = 1; i < m_NumSamples; ++i)
         {
@@ -73,6 +86,8 @@ template <class T> class FloatingAverage
 
     T AbsMinimum() const
     {
+        if (m_NumSamples == 0 || !m_Samples)
+            return 0;
         T min = m_Samples[0];
         for (unsigned int i = 1; i < m_NumSamples; ++i)
         {
@@ -84,6 +99,8 @@ template <class T> class FloatingAverage
 
     T Maximum() const
     {
+        if (m_NumSamples == 0 || !m_Samples)
+            return 0;
         T max = m_Samples[0];
         for (unsigned int i = 1; i < m_NumSamples; ++i)
         {
@@ -95,6 +112,8 @@ template <class T> class FloatingAverage
 
     T AbsMaximum() const
     {
+        if (m_NumSamples == 0 || !m_Samples)
+            return 0;
         T max = m_Samples[0];
         for (unsigned int i = 1; i < m_NumSamples; ++i)
         {

@@ -45,16 +45,19 @@ template <class T> class GrowableArray
         HRESULT hr = S_OK;
         if (alloc > m_allocated || !m_pArray)
         {
+            if (alloc > SIZE_MAX / sizeof(T))
+                return E_OUTOFMEMORY;
             T *pNew = (T *)realloc(m_pArray, sizeof(T) * alloc);
             if (!pNew)
             {
                 free(m_pArray);
                 m_pArray = nullptr;
+                m_count = 0;
                 m_allocated = 0;
                 return E_OUTOFMEMORY;
             }
             m_pArray = pNew;
-            ZeroMemory(m_pArray + m_allocated, (alloc - m_allocated) * sizeof(T));
+            ZeroMemory(m_pArray + m_allocated, (size_t)(alloc - m_allocated) * sizeof(T));
             m_allocated = alloc;
         }
         return hr;
@@ -87,35 +90,43 @@ template <class T> class GrowableArray
 
     HRESULT Append(const T *other, DWORD dwSize)
     {
-        HRESULT hr = S_OK;
+        if (dwSize == 0)
+            return S_OK;
+        if (!other)
+            return E_POINTER;
         DWORD old = GetCount();
-        hr = SetSize(old + dwSize);
+        if (old > MAXDWORD - dwSize)
+            return E_OUTOFMEMORY;
+        HRESULT hr = SetSize(old + dwSize);
         if (SUCCEEDED(hr))
-            memcpy(m_pArray + old, other, dwSize);
+            memcpy(m_pArray + old, other, (size_t)dwSize * sizeof(T));
 
-        return S_OK;
+        return hr;
     }
 
     HRESULT AppendZero(DWORD dwSize)
     {
-        HRESULT hr = S_OK;
+        if (dwSize == 0)
+            return S_OK;
         DWORD old = GetCount();
-        hr = SetSize(old + dwSize);
+        if (old > MAXDWORD - dwSize)
+            return E_OUTOFMEMORY;
+        HRESULT hr = SetSize(old + dwSize);
         if (SUCCEEDED(hr))
-            memset(m_pArray + old, 0, dwSize);
+            memset(m_pArray + old, 0, (size_t)dwSize * sizeof(T));
 
-        return S_OK;
+        return hr;
     }
 
     void Consume(DWORD dwSize)
     {
         ASSERT(dwSize <= m_count);
 
-        if (dwSize == m_count)
+        if (dwSize >= m_count)
             Clear();
-        else
+        else if (dwSize > 0)
         {
-            memmove(m_pArray, m_pArray + dwSize, m_count - dwSize);
+            memmove(m_pArray, m_pArray + dwSize, (size_t)(m_count - dwSize) * sizeof(T));
             m_count -= dwSize;
         }
     }

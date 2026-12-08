@@ -135,7 +135,7 @@ void CBaseDSPropPage::ListView_AddCol(HWND hlv, int &ncol, int w, const wchar_t 
 HRESULT CBaseDSPropPage::ShowPropPageDialog(IBaseFilter *pFilter, HWND hwndOwner)
 {
     CheckPointer(pFilter, E_INVALIDARG);
-    CoInitialize(nullptr);
+    HRESULT hrCo = CoInitialize(nullptr);
 
     // Get PropertyPages interface
     ISpecifyPropertyPages *pProp = nullptr;
@@ -143,36 +143,44 @@ HRESULT CBaseDSPropPage::ShowPropPageDialog(IBaseFilter *pFilter, HWND hwndOwner
     if (SUCCEEDED(hr) && pProp)
     {
         // Get the filter's name and IUnknown pointer.
-        FILTER_INFO FilterInfo;
-        hr = pFilter->QueryFilterInfo(&FilterInfo);
-        // We don't need the graph, so don't sit on a ref to it
-        if (FilterInfo.pGraph)
-            FilterInfo.pGraph->Release();
+        FILTER_INFO FilterInfo = {};
+        if (SUCCEEDED(pFilter->QueryFilterInfo(&FilterInfo)))
+        {
+            // We don't need the graph, so don't sit on a ref to it
+            if (FilterInfo.pGraph)
+                FilterInfo.pGraph->Release();
+        }
 
         IUnknown *pFilterUnk = nullptr;
-        pFilter->QueryInterface<IUnknown>(&pFilterUnk);
+        hr = pFilter->QueryInterface<IUnknown>(&pFilterUnk);
 
-        // Show the page.
-        CAUUID caGUID;
-        pProp->GetPages(&caGUID);
+        CAUUID caGUID = {};
+        if (SUCCEEDED(hr) && pFilterUnk)
+        {
+            hr = pProp->GetPages(&caGUID);
+        }
         pProp->Release();
-        hr = OleCreatePropertyFrame(hwndOwner,          // Parent window
-                                    0, 0,               // Reserved
-                                    FilterInfo.achName, // Caption for the dialog box
-                                    1,                  // Number of objects (just the filter)
-                                    &pFilterUnk,        // Array of object pointers.
-                                    caGUID.cElems,      // Number of property pages
-                                    caGUID.pElems,      // Array of property page CLSIDs
-                                    0,                  // Locale identifier
-                                    0, nullptr          // Reserved
-        );
+
+        if (SUCCEEDED(hr) && pFilterUnk)
+        {
+            // Show the page.
+            hr = OleCreatePropertyFrame(hwndOwner,          // Parent window
+                                        0, 0,               // Reserved
+                                        FilterInfo.achName, // Caption for the dialog box
+                                        1,                  // Number of objects (just the filter)
+                                        &pFilterUnk,        // Array of object pointers.
+                                        caGUID.cElems,      // Number of property pages
+                                        caGUID.pElems,      // Array of property page CLSIDs
+                                        0,                  // Locale identifier
+                                        0, nullptr          // Reserved
+            );
+        }
 
         // Clean up.
-        pFilterUnk->Release();
+        SafeRelease(&pFilterUnk);
         CoTaskMemFree(caGUID.pElems);
-
-        hr = S_OK;
     }
-    CoUninitialize();
+    if (SUCCEEDED(hrCo))
+        CoUninitialize();
     return hr;
 }

@@ -28,6 +28,23 @@ class CRegistry
   public:
     CRegistry();
     CRegistry(HKEY hkeyRoot, LPCTSTR pszSubKey, HRESULT &hr, BOOL bReadOnly = FALSE, BOOL b64Bit = TRUE);
+    CRegistry(const CRegistry &) = delete;
+    CRegistry &operator=(const CRegistry &) = delete;
+    CRegistry(CRegistry &&other) noexcept : m_key(other.m_key) { other.m_key = nullptr; }
+    CRegistry &operator=(CRegistry &&other) noexcept
+    {
+        if (this != &other)
+        {
+            if (m_key)
+            {
+                RegCloseKey(*m_key);
+                delete m_key;
+            }
+            m_key = other.m_key;
+            other.m_key = nullptr;
+        }
+        return *this;
+    }
     ~CRegistry();
 
     HRESULT Open(HKEY hkeyRoot, LPCTSTR pszSubKey, BOOL bReadOnly = FALSE, BOOL b64Bit = TRUE);

@@ -59,28 +59,70 @@ STDMETHODIMP CDSMResourceBag::ResGet(DWORD iIndex, BSTR *ppName, BSTR *ppDesc, B
 
     CDSMResource &r = m_resources[iIndex];
 
+    BSTR name = nullptr;
+    BSTR desc = nullptr;
+    BSTR mime = nullptr;
+    BYTE *data = nullptr;
+    DWORD dataLen = (DWORD)r.data.size();
+
     if (ppName)
     {
-        *ppName = SysAllocString(r.name.data());
-        if (*ppName == NULL)
+        name = SysAllocString(r.name.data());
+        if (!name)
             return E_OUTOFMEMORY;
     }
     if (ppDesc)
     {
-        *ppDesc = SysAllocString(r.desc.data());
-        if (*ppDesc == NULL)
+        desc = SysAllocString(r.desc.data());
+        if (!desc)
+        {
+            SysFreeString(name);
             return E_OUTOFMEMORY;
+        }
     }
     if (ppMime)
     {
-        *ppMime = SysAllocString(r.mime.data());
-        if (*ppMime == NULL)
+        mime = SysAllocString(r.mime.data());
+        if (!mime)
+        {
+            SysFreeString(desc);
+            SysFreeString(name);
             return E_OUTOFMEMORY;
+        }
     }
     if (ppData)
     {
-        *pDataLen = (DWORD)r.data.size();
-        memcpy(*ppData = (BYTE *)CoTaskMemAlloc(*pDataLen), r.data.data(), *pDataLen);
+        if (!pDataLen)
+        {
+            SysFreeString(mime);
+            SysFreeString(desc);
+            SysFreeString(name);
+            return E_POINTER;
+        }
+        if (dataLen > 0)
+        {
+            data = (BYTE *)CoTaskMemAlloc(dataLen);
+            if (!data)
+            {
+                SysFreeString(mime);
+                SysFreeString(desc);
+                SysFreeString(name);
+                return E_OUTOFMEMORY;
+            }
+            memcpy(data, r.data.data(), dataLen);
+        }
+    }
+
+    if (ppName)
+        *ppName = name;
+    if (ppDesc)
+        *ppDesc = desc;
+    if (ppMime)
+        *ppMime = mime;
+    if (ppData)
+    {
+        *pDataLen = dataLen;
+        *ppData = data;
     }
     if (pTag)
     {
