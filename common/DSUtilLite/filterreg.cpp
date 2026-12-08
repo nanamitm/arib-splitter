@@ -110,22 +110,29 @@ void RegisterProtocolSourceFilter(const CLSID &clsid, LPCWSTR protocol)
 
 void UnRegisterProtocolSourceFilter(LPCWSTR protocol)
 {
-    DeleteRegKey(protocol, _T(""));
+    if (!protocol || !protocol[0])
+        return;
+    HKEY hKey = nullptr;
+    if (RegOpenKeyEx(HKEY_CLASSES_ROOT, protocol, 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS)
+    {
+        RegDeleteValue(hKey, _T("Source Filter"));
+        RegCloseKey(hKey);
+    }
 }
 
-void RegisterSourceFilter(const CLSID &clsid, const GUID &subtype2, std::list<LPCWSTR> chkbytes, ...)
+void RegisterSourceFilter(const CLSID &clsid, const GUID &subtype2, const std::list<LPCWSTR> &chkbytes,
+                          const std::list<LPCWSTR> &extensions)
 {
     std::wstring null = CStringFromGUID(GUID_NULL);
     std::wstring majortype = CStringFromGUID(MEDIATYPE_Stream);
     std::wstring subtype = CStringFromGUID(subtype2);
 
     int i = 0;
-    std::list<LPCWSTR>::iterator it;
-    for (it = chkbytes.begin(); it != chkbytes.end(); ++it)
+    for (LPCWSTR chk : chkbytes)
     {
         WCHAR idx[10] = {0};
         swprintf_s(idx, _T("%d"), i);
-        SetRegKeyValue(_T("Media Type\\") + majortype, subtype, idx, *it);
+        SetRegKeyValue(_T("Media Type\\") + majortype, subtype, idx, chk);
         i++;
     }
 
@@ -133,14 +140,11 @@ void RegisterSourceFilter(const CLSID &clsid, const GUID &subtype2, std::list<LP
 
     DeleteRegKey(_T("Media Type\\") + null, subtype);
 
-    va_list extensions;
-    va_start(extensions, chkbytes);
-    LPCWSTR ext = nullptr;
-    while (ext = va_arg(extensions, LPCWSTR))
+    for (LPCWSTR ext : extensions)
     {
-        DeleteRegKey(_T("Media Type\\Extensions"), ext);
+        if (ext)
+            DeleteRegKey(_T("Media Type\\Extensions"), ext);
     }
-    va_end(extensions);
 }
 
 void UnRegisterSourceFilter(const GUID &subtype)

@@ -692,6 +692,8 @@ std::string ISO6391To6392(LPCSTR code)
 
 std::string ISO6392To6391(LPCSTR code)
 {
+    if (!code)
+        return std::string();
     CHAR tmp[3 + 1];
     strncpy_s(tmp, code, 3);
     tmp[3] = 0;
@@ -701,7 +703,7 @@ std::string ISO6392To6391(LPCSTR code)
         if ((s_isolangs[i].iso6392 && !strcmp(s_isolangs[i].iso6392, tmp)) ||
             (s_isolangs[i].iso6392_2 && !strcmp(s_isolangs[i].iso6392_2, tmp)))
         {
-            return s_isolangs[i].iso6391;
+            return s_isolangs[i].iso6391 ? std::string(s_isolangs[i].iso6391) : std::string();
         }
     }
     return std::string();
@@ -709,6 +711,8 @@ std::string ISO6392To6391(LPCSTR code)
 
 LCID ProbeLangForLCID(LPCSTR code)
 {
+    if (!code)
+        return 0;
     if (strlen(code) == 3)
     {
         return ISO6392ToLcid(code);

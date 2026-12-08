@@ -49,16 +49,7 @@ STDMETHODIMP CMediaSampleSideData::QueryInterface(REFIID riid, __deref_out void 
 STDMETHODIMP_(ULONG) CMediaSampleSideData::Release()
 {
     /* Decrement our own private reference count */
-    LONG lRef;
-    if (m_cRef == 1)
-    {
-        lRef = 0;
-        m_cRef = 0;
-    }
-    else
-    {
-        lRef = InterlockedDecrement(&m_cRef);
-    }
+    LONG lRef = InterlockedDecrement(&m_cRef);
     ASSERT(lRef >= 0);
 
     /* Did we release our final reference count */

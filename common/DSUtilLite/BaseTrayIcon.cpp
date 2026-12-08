@@ -66,9 +66,13 @@ CBaseTrayIcon::~CBaseTrayIcon(void)
     if (m_hWnd)
     {
         SendMessage(m_hWnd, MSG_QUIT, 0, 0);
-        WaitForSingleObject(m_hThread, INFINITE);
     }
-    CloseHandle(m_hThread);
+    if (m_hThread)
+    {
+        WaitForSingleObject(m_hThread, INFINITE);
+        CloseHandle(m_hThread);
+        m_hThread = nullptr;
+    }
 }
 
 HRESULT CBaseTrayIcon::StartMessageThread()
@@ -80,6 +84,8 @@ HRESULT CBaseTrayIcon::StartMessageThread()
                                        0,                 /* 0 = Start Immediately */
                                        nullptr            /* Thread Address */
     );
+    if (!m_hThread)
+        return E_FAIL;
     m_evSetupFinished.Wait();
     return S_OK;
 }
@@ -164,8 +170,9 @@ HRESULT CBaseTrayIcon::RegisterWindowClass()
 HRESULT CBaseTrayIcon::CreateMessageWindow()
 {
     m_hWnd = CreateWindowEx(0, m_wszClassName, L"LAV Tray Message Window", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
-                            nullptr, nullptr);
-    SetWindowLongPtr(m_hWnd, GWLP_USERDATA, LONG_PTR(this));
+                            g_hInst, nullptr);
+    if (m_hWnd)
+        SetWindowLongPtr(m_hWnd, GWLP_USERDATA, LONG_PTR(this));
     return m_hWnd == nullptr ? E_FAIL : S_OK;
 }
 
@@ -179,7 +186,7 @@ HRESULT CBaseTrayIcon::CreateTrayIconData()
     m_NotifyIconData.hIcon = (HICON)LoadImage(g_hInst, MAKEINTRESOURCE(m_resIcon), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
     m_NotifyIconData.uCallbackMessage = MSG_TRAYICON;
     m_NotifyIconData.uVersion = NOTIFYICON_VERSION;
-    wcscpy_s(m_NotifyIconData.szTip, m_wszName);
+    wcsncpy_s(m_NotifyIconData.szTip, m_wszName ? m_wszName : L"", _TRUNCATE);
 
     return S_OK;
 }
@@ -214,7 +221,8 @@ LRESULT CALLBACK CBaseTrayIcon::WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
     switch (uMsg)
     {
     case WM_DESTROY:
-        Shell_NotifyIcon(NIM_DELETE, &icon->m_NotifyIconData);
+        if (icon)
+            Shell_NotifyIcon(NIM_DELETE, &icon->m_NotifyIconData);
         PostQuitMessage(0);
         break;
     case MSG_QUIT: DestroyWindow(hwnd); break;
