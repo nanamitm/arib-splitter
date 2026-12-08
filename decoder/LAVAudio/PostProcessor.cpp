@@ -511,12 +511,14 @@ HRESULT CLAVAudio::PerformAVRProcessing(BufferDetails *buffer)
         if (buffer->sfFormat == SampleFormat_24 && outputFormat == SampleFormat_32)
         {
             PadTo32(buffer);
+            av_channel_layout_uninit(&chMixingLayout);
             return S_OK;
         }
         else if (buffer->sfFormat == SampleFormat_32 && outputFormat == SampleFormat_24)
         {
             buffer->wBitsPerSample = 24;
             Truncate32Buffer(buffer);
+            av_channel_layout_uninit(&chMixingLayout);
             return S_OK;
         }
     }
@@ -544,8 +546,13 @@ HRESULT CLAVAudio::PerformAVRProcessing(BufferDetails *buffer)
         m_MixingInputFormat = buffer->sfFormat;
         m_sfRemixFormat = outputFormat;
 
-        swr_alloc_set_opts2(&m_swrContext, &chMixingLayout, get_ff_sample_fmt(m_sfRemixFormat), buffer->dwSamplesPerSec,
-                               &buffer->layout, get_ff_sample_fmt(buffer->sfFormat), buffer->dwSamplesPerSec, 0, NULL);
+        ret = swr_alloc_set_opts2(&m_swrContext, &chMixingLayout, get_ff_sample_fmt(m_sfRemixFormat), buffer->dwSamplesPerSec,
+                                  &buffer->layout, get_ff_sample_fmt(buffer->sfFormat), buffer->dwSamplesPerSec, 0, NULL);
+        if (ret < 0 || !m_swrContext)
+        {
+            DbgLog((LOG_ERROR, 10, L"swr_alloc_set_opts2 failed"));
+            goto setuperr;
+        }
 
         av_opt_set_int(m_swrContext, "dither_method",
                        m_settings.SampleConvertDither ? SWR_DITHER_TRIANGULAR_HIGHPASS : SWR_DITHER_NONE, 0);
@@ -593,13 +600,18 @@ HRESULT CLAVAudio::PerformAVRProcessing(BufferDetails *buffer)
     LAVAudioSampleFormat bufferFormat =
         (m_sfRemixFormat == SampleFormat_24) ? SampleFormat_32 : m_sfRemixFormat; // avresample always outputs 32-bit
 
+    const int outSamplesCapacity = FFALIGN(buffer->nSamples, 32);
     GrowableArray<BYTE> *pcmOut = new GrowableArray<BYTE>();
-    pcmOut->Allocate(FFALIGN(buffer->nSamples, 32) * m_chRemixLayout.nb_channels *
-                     get_byte_per_sample(bufferFormat));
+    if (FAILED(pcmOut->Allocate((DWORD)outSamplesCapacity * m_chRemixLayout.nb_channels *
+                                get_byte_per_sample(bufferFormat))))
+    {
+        delete pcmOut;
+        return E_OUTOFMEMORY;
+    }
     BYTE *pOut = pcmOut->Ptr();
 
     BYTE *pIn = buffer->bBuffer->Ptr();
-    ret = swr_convert(m_swrContext, &pOut, pcmOut->GetAllocated(), (const uint8_t **)&pIn, buffer->nSamples);
+    ret = swr_convert(m_swrContext, &pOut, outSamplesCapacity, (const uint8_t **)&pIn, buffer->nSamples);
     if (ret < 0)
     {
         DbgLog((LOG_ERROR, 10, L"swr_convert failed"));
@@ -612,6 +624,7 @@ HRESULT CLAVAudio::PerformAVRProcessing(BufferDetails *buffer)
     av_channel_layout_copy(&buffer->layout, &m_chRemixLayout);
     buffer->sfFormat = bufferFormat;
     buffer->wBitsPerSample = get_byte_per_sample(m_sfRemixFormat) << 3;
+    buffer->nSamples = (unsigned)ret;
     buffer->bBuffer->SetSize(buffer->layout.nb_channels * buffer->nSamples * get_byte_per_sample(buffer->sfFormat));
 
     return S_OK;
@@ -704,13 +717,16 @@ HRESULT CLAVAudio::PostProcess(BufferDetails *buffer)
     }
 
     // Map to the requested 5.1 layout
-    if (m_settings.Output51Legacy && buffer->layout.u.mask == AV_CH_LAYOUT_5POINT1)
-        buffer->layout.u.mask = AV_CH_LAYOUT_5POINT1_BACK;
-    else if (!m_settings.Output51Legacy && buffer->layout.u.mask == AV_CH_LAYOUT_5POINT1_BACK)
-        buffer->layout.u.mask = AV_CH_LAYOUT_5POINT1;
+    if (buffer->layout.order == AV_CHANNEL_ORDER_NATIVE)
+    {
+        if (m_settings.Output51Legacy && buffer->layout.u.mask == AV_CH_LAYOUT_5POINT1)
+            buffer->layout.u.mask = AV_CH_LAYOUT_5POINT1_BACK;
+        else if (!m_settings.Output51Legacy && buffer->layout.u.mask == AV_CH_LAYOUT_5POINT1_BACK)
+            buffer->layout.u.mask = AV_CH_LAYOUT_5POINT1;
+    }
 
     // Check if current output uses back layout, and keep it active in that case
-    if (buffer->layout.u.mask == AV_CH_LAYOUT_5POINT1)
+    if (buffer->layout.order == AV_CHANNEL_ORDER_NATIVE && buffer->layout.u.mask == AV_CH_LAYOUT_5POINT1)
     {
         WAVEFORMATEX *wfe = (WAVEFORMATEX *)m_pOutput->CurrentMediaType().Format();
         if (wfe->wFormatTag == WAVE_FORMAT_EXTENSIBLE)
@@ -731,19 +747,19 @@ HRESULT CLAVAudio::PostProcess(BufferDetails *buffer)
     }
 
     // 6.1 -> 7.1 expansion
-    if (m_settings.Expand61)
+    if (m_settings.Expand61 && buffer->layout.order == AV_CHANNEL_ORDER_NATIVE)
     {
         if (buffer->layout.u.mask == AV_CH_LAYOUT_6POINT1_BACK)
         {
             ExtendedChannelMap map = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {6, -2}, {6, -2}, {4, 0}, {5, 0}};
             ExtendedChannelMapping(buffer, 8, map);
-            buffer->layout.u.mask = AV_CH_LAYOUT_7POINT1;
+            av_channel_layout_from_mask(&buffer->layout, AV_CH_LAYOUT_7POINT1);
         }
         else if (buffer->layout.u.mask == AV_CH_LAYOUT_6POINT1)
         {
             ExtendedChannelMap map = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, -2}, {4, -2}, {5, 0}, {6, 0}};
             ExtendedChannelMapping(buffer, 8, map);
-            buffer->layout.u.mask = AV_CH_LAYOUT_7POINT1;
+            av_channel_layout_from_mask(&buffer->layout, AV_CH_LAYOUT_7POINT1);
         }
     }
 

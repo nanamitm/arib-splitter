@@ -218,6 +218,8 @@ static bool ParseTrueHDMajorSyncHeaders(const BYTE *p, int buffsize, int &ratebi
         int extension_size = p[30] >> 4;
         major_sync_size += 2 + extension_size * 2;
     }
+    if (buffsize < major_sync_size + 4)
+        return false;
 
     GetBitContext gb;
     init_get_bits8(&gb, p + 4, buffsize - 4);
@@ -243,27 +245,42 @@ static bool ParseTrueHDMajorSyncHeaders(const BYTE *p, int buffsize, int &ratebi
     skip_bits(&gb, 15); // peak_data_rate
 
     int num_substreams = get_bits(&gb, 4);
-    skip_bits_long(&gb, 4 + (major_sync_size - 17) * 8);
+    const int skipAfterSubstreams = 4 + (major_sync_size - 17) * 8;
+    if (get_bits_left(&gb) < skipAfterSubstreams)
+        return false;
+    skip_bits_long(&gb, skipAfterSubstreams);
 
     // substream directory
     for (int i = 0; i < num_substreams; i++)
     {
+        if (get_bits_left(&gb) < 16)
+            return false;
         int extra_substream_word = get_bits1(&gb);
         skip_bits1(&gb);    // restart_nonexistent
         skip_bits1(&gb);    // crc_present
         skip_bits1(&gb);    // reserved
         skip_bits(&gb, 12); // substream_end_ptr
         if (extra_substream_word)
+        {
+            if (get_bits_left(&gb) < 16)
+                return false;
             skip_bits(&gb, 16); // drc_gain_update, drc_time_update, reserved
+        }
     }
 
     // substream segments
     for (int i = 0; i < num_substreams; i++)
     {
+        if (get_bits_left(&gb) < 1)
+            break;
         if (get_bits1(&gb))
         { // block_header_exists
+            if (get_bits_left(&gb) < 1)
+                break;
             if (get_bits1(&gb))
             {                       // restart_header_exists
+                if (get_bits_left(&gb) < 30)
+                    return false;
                 skip_bits(&gb, 14); // restart_sync_word
                 output_timing = get_bits(&gb, 16);
                 output_timing_present = true;
@@ -288,6 +305,9 @@ HRESULT CLAVAudio::BitstreamTrueHD(const BYTE *p, int buffsize, HRESULT *hrDeliv
     // case they'll be preceded by smaller frames to keep the average bitrate constant.
     // A constant padding to 2560 bytes can work (this is how the ffmpeg spdifenc module works), however
     // high-bitrate streams can overshoot this size and therefor require proper handling of dynamic padding.
+
+    if (!p || buffsize < 8)
+        return E_FAIL;
 
     uint16_t output_timing = 0;
     bool bOutputTimingPresent = false;

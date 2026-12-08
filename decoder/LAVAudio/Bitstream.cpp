@@ -56,7 +56,7 @@ BOOL CLAVAudio::IsBitstreaming(AVCodecID codec)
 HRESULT CLAVAudio::InitBitstreaming()
 {
     // Alloc buffer for the AVIO context
-    BYTE *buffer = (BYTE *)CoTaskMemAlloc(LAV_BITSTREAM_BUFFER_SIZE + AV_INPUT_BUFFER_PADDING_SIZE);
+    BYTE *buffer = (BYTE *)av_malloc(LAV_BITSTREAM_BUFFER_SIZE + AV_INPUT_BUFFER_PADDING_SIZE);
     if (!buffer)
         return E_OUTOFMEMORY;
 
@@ -64,7 +64,7 @@ HRESULT CLAVAudio::InitBitstreaming()
     m_avioBitstream = avio_alloc_context(buffer, LAV_BITSTREAM_BUFFER_SIZE, 1, this, nullptr, BSWriteBuffer, nullptr);
     if (!m_avioBitstream)
     {
-        SAFE_CO_FREE(buffer);
+        av_freep(&buffer);
         return E_FAIL;
     }
 
@@ -75,8 +75,8 @@ HRESULT CLAVAudio::ShutdownBitstreaming()
 {
     if (m_avioBitstream)
     {
-        SAFE_CO_FREE(m_avioBitstream->buffer);
-        av_freep(&m_avioBitstream);
+        av_freep(&m_avioBitstream->buffer);
+        avio_context_free(&m_avioBitstream);
     }
     return S_OK;
 }
@@ -142,6 +142,7 @@ HRESULT CLAVAudio::CreateBitstreamContext(AVCodecID codec, WAVEFORMATEX *wfe)
         DbgLog((LOG_ERROR, 10, L"::CreateBitstreamContext() -- av_write_header returned an error code (%d)", -ret));
         goto fail;
     }
+    m_bBitstreamHeaderWritten = TRUE;
 
     return S_OK;
 fail:
@@ -198,10 +199,12 @@ HRESULT CLAVAudio::FreeBitstreamContext()
 {
     if (m_avBSContext)
     {
-        av_write_trailer(m_avBSContext); // For the SPDIF muxer that frees the buffers
+        if (m_bBitstreamHeaderWritten)
+            av_write_trailer(m_avBSContext); // For the SPDIF muxer that frees the buffers
         avformat_free_context(m_avBSContext);
     }
     m_avBSContext = nullptr;
+    m_bBitstreamHeaderWritten = FALSE;
 
     av_packet_free(&m_pBitstreamPacket);
 

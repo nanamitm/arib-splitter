@@ -103,6 +103,8 @@ HRESULT CBitstreamParser::ParseAC3(BYTE *pBuffer, DWORD dwSize)
 
 HRESULT CBitstreamParser::ParseTrueHD(BYTE *pBuffer, DWORD dwSize)
 {
+    if (!pBuffer || dwSize < 9)
+        return E_FAIL;
     if (AV_RB32(pBuffer + 4) == 0xf8726fba)
     {
         int nRatebits = pBuffer[8] >> 4;

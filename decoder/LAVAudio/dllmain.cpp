@@ -90,12 +90,19 @@ void CALLBACK OpenConfiguration(HWND hwnd, HINSTANCE hinst, LPSTR lpszCmdLine, i
 {
     HRESULT hr = S_OK;
     CUnknown *pInstance = CreateInstance<CLAVAudio>(nullptr, &hr);
-    IBaseFilter *pFilter = nullptr;
-    pInstance->NonDelegatingQueryInterface(IID_IBaseFilter, (void **)&pFilter);
-    if (pFilter)
+    if (!pInstance || FAILED(hr))
     {
-        pFilter->AddRef();
-        CBaseDSPropPage::ShowPropPageDialog(pFilter);
+        delete pInstance;
+        return;
     }
-    delete pInstance;
+    IBaseFilter *pFilter = nullptr;
+    if (SUCCEEDED(pInstance->NonDelegatingQueryInterface(IID_IBaseFilter, (void **)&pFilter)) && pFilter)
+    {
+        CBaseDSPropPage::ShowPropPageDialog(pFilter);
+        pFilter->Release();
+    }
+    else
+    {
+        delete pInstance;
+    }
 }

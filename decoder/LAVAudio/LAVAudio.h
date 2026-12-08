@@ -431,5 +431,9 @@ class __declspec(uuid("40920401-7808-4AB3-B7EF-6EEAF8C262F0")) CLAVAudio
         unsigned int deint_id;
     } m_raData;
 
+    BOOL m_bBitstreamHeaderWritten = FALSE;
+    CCritSec m_csDRC;
+    BOOL m_bDRCPending = FALSE;
+
     CBaseTrayIcon *m_pTrayIcon = nullptr;
 };

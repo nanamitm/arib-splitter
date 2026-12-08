@@ -279,7 +279,11 @@ HRESULT CLAVAudio::ReadSettings(HKEY rootKey)
 
         dwVal = reg.ReadDWORD(L"DualMonoMode", hr);
         if (SUCCEEDED(hr) && dwVal <= DualMono_Sub)
+        {
+            CAutoLock lock(&m_csDualMono);
             m_settings.DualMonoMode = dwVal;
+            m_bDualMonoPending = TRUE;
+        }
 
         dwVal = reg.ReadDWORD(L"MixingLayout", hr);
         if (SUCCEEDED(hr))
@@ -384,7 +388,12 @@ HRESULT CLAVAudio::SaveSettings()
         reg.WriteBOOL(L"AudioDelayEnabled", m_settings.AudioDelayEnabled);
         reg.WriteDWORD(L"AudioDelay", m_settings.AudioDelay);
 
-        reg.WriteDWORD(L"DualMonoMode", m_settings.DualMonoMode);
+        DWORD dwDualMonoMode;
+        {
+            CAutoLock lock(&m_csDualMono);
+            dwDualMonoMode = m_settings.DualMonoMode;
+        }
+        reg.WriteDWORD(L"DualMonoMode", dwDualMonoMode);
 
         reg.WriteBOOL(L"Mixing", m_settings.MixingEnabled);
         reg.WriteDWORD(L"MixingLayout", m_settings.MixingLayout);
@@ -537,6 +546,10 @@ HRESULT CLAVAudio::SetRuntimeConfig(BOOL bRuntimeConfig)
 {
     m_bRuntimeConfig = bRuntimeConfig;
     LoadSettings();
+    {
+        CAutoLock lock(&m_csDualMono);
+        m_bDualMonoPending = TRUE;
+    }
 
     // Tray Icon is disabled by default
     SAFE_DELETE(m_pTrayIcon);
@@ -546,13 +559,11 @@ HRESULT CLAVAudio::SetRuntimeConfig(BOOL bRuntimeConfig)
 
 HRESULT CLAVAudio::SetDRC(BOOL bDRCEnabled, int fDRCLevel)
 {
-    m_settings.DRCEnabled = bDRCEnabled;
-    m_settings.DRCLevel = fDRCLevel;
-
-    if (m_pAVCtx)
     {
-        float fDRC = bDRCEnabled ? (float)fDRCLevel / 100.0f : 0.0f;
-        av_opt_set_double(m_pAVCtx, "drc_scale", fDRC, AV_OPT_SEARCH_CHILDREN);
+        CAutoLock lock(&m_csDRC);
+        m_settings.DRCEnabled = bDRCEnabled;
+        m_settings.DRCLevel = fDRCLevel;
+        m_bDRCPending = TRUE;
     }
 
     SaveSettings();
@@ -587,7 +598,7 @@ BOOL CLAVAudio::GetBitstreamConfig(LAVBitstreamCodec bsCodec)
 
 HRESULT CLAVAudio::SetBitstreamConfig(LAVBitstreamCodec bsCodec, BOOL bEnabled)
 {
-    if (bsCodec >= Bitstream_NB)
+    if (bsCodec < 0 || bsCodec >= Bitstream_NB)
         return E_FAIL;
 
     m_settings.bBitstream[bsCodec] = (bEnabled != 0);
@@ -883,7 +894,7 @@ HRESULT CLAVAudio::GetDecodeDetails(const char **pCodec, const char **pDecodeFor
         if (pCodec)
         {
             const AVCodec *codec = avcodec_find_decoder(m_nCodecId);
-            *pCodec = codec->name;
+            *pCodec = codec ? codec->name : "";
         }
         if (pnChannels)
         {
@@ -1608,20 +1619,29 @@ HRESULT CLAVAudio::ffmpeg_init(AVCodecID codec, const void *format, const GUID f
         if (codec == AV_CODEC_ID_COOK || codec == AV_CODEC_ID_ATRAC3 || codec == AV_CODEC_ID_SIPR)
         {
             uint8_t *extra = (uint8_t *)av_mallocz(extralen + AV_INPUT_BUFFER_PADDING_SIZE);
+            if (!extra)
+            {
+                ffmpeg_shutdown();
+                return E_OUTOFMEMORY;
+            }
             getExtraData((BYTE *)format, &format_type, formatlen, extra, nullptr);
 
-            if (extra[0] == '.' && extra[1] == 'r' && extra[2] == 'a' && extra[3] == 0xfd)
+            if (extralen >= 4 && extra[0] == '.' && extra[1] == 'r' && extra[2] == 'a' && extra[3] == 0xfd)
             {
                 HRESULT hr = ParseRealAudioHeader(extra, extralen);
                 av_freep(&extra);
                 if (FAILED(hr))
+                {
+                    ffmpeg_shutdown();
                     return hr;
+                }
 
                 if (codec == AV_CODEC_ID_SIPR)
                 {
                     if (m_raData.flavor > 3)
                     {
                         DbgLog((LOG_TRACE, 10, L"->  Invalid SIPR flavor (%d)", m_raData.flavor));
+                        ffmpeg_shutdown();
                         return VFW_E_UNSUPPORTED_AUDIO;
                     }
                     m_pAVCtx->block_align = ff_sipr_subpk_size[m_raData.flavor];
@@ -1635,7 +1655,10 @@ HRESULT CLAVAudio::ffmpeg_init(AVCodecID codec, const void *format, const GUID f
                 if (m_raData.deint_id == MKBETAG('g', 'e', 'n', 'r'))
                 {
                     if (m_raData.sub_packet_size <= 0 || m_raData.sub_packet_size > m_raData.audio_framesize)
+                    {
+                        ffmpeg_shutdown();
                         return VFW_E_UNSUPPORTED_AUDIO;
+                    }
                 }
             }
             else
@@ -1647,8 +1670,13 @@ HRESULT CLAVAudio::ffmpeg_init(AVCodecID codec, const void *format, const GUID f
         }
         else
         {
+            m_pAVCtx->extradata = (uint8_t *)av_mallocz(extralen + AV_INPUT_BUFFER_PADDING_SIZE);
+            if (!m_pAVCtx->extradata)
+            {
+                ffmpeg_shutdown();
+                return E_OUTOFMEMORY;
+            }
             m_pAVCtx->extradata_size = (int)extralen;
-            m_pAVCtx->extradata = (uint8_t *)av_mallocz(m_pAVCtx->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
             getExtraData((BYTE *)format, &format_type, formatlen, m_pAVCtx->extradata, nullptr);
         }
     }
@@ -1659,6 +1687,11 @@ HRESULT CLAVAudio::ffmpeg_init(AVCodecID codec, const void *format, const GUID f
     if (ret >= 0)
     {
         m_pFrame = av_frame_alloc();
+        if (!m_pFrame)
+        {
+            ffmpeg_shutdown();
+            return E_OUTOFMEMORY;
+        }
         m_bDualMonoCapable.store(
             (codec == AV_CODEC_ID_AAC || codec == AV_CODEC_ID_AAC_LATM) && m_pAVCtx->priv_data &&
                 av_opt_find(m_pAVCtx->priv_data, "dual_mono_mode", nullptr, 0, 0) != nullptr,
@@ -1676,6 +1709,7 @@ HRESULT CLAVAudio::ffmpeg_init(AVCodecID codec, const void *format, const GUID f
     }
     else
     {
+        ffmpeg_shutdown();
         return VFW_E_UNSUPPORTED_AUDIO;
     }
 
@@ -1764,6 +1798,7 @@ HRESULT CLAVAudio::ffmpeg_init(AVCodecID codec, const void *format, const GUID f
     // Some sanity checks
     if (m_pAVCtx->ch_layout.nb_channels > 64)
     {
+        ffmpeg_shutdown();
         return VFW_E_UNSUPPORTED_AUDIO;
     }
 
@@ -1985,6 +2020,27 @@ HRESULT CLAVAudio::Receive(IMediaSample *pIn)
     if (TakePendingDualMonoMode(&dwDualMono))
         ApplyDualMonoMode(dwDualMono);
 
+    {
+        BOOL applyDRC = FALSE;
+        BOOL drcEnabled = FALSE;
+        int drcLevel = 0;
+        {
+            CAutoLock lock(&m_csDRC);
+            if (m_bDRCPending)
+            {
+                applyDRC = TRUE;
+                drcEnabled = m_settings.DRCEnabled;
+                drcLevel = m_settings.DRCLevel;
+                m_bDRCPending = FALSE;
+            }
+        }
+        if (applyDRC && m_pAVCtx)
+        {
+            float fDRC = drcEnabled ? (float)drcLevel / 100.0f : 0.0f;
+            av_opt_set_double(m_pAVCtx, "drc_scale", fDRC, AV_OPT_SEARCH_CHILDREN);
+        }
+    }
+
     HRESULT hr;
 
     AM_SAMPLE2_PROPERTIES const *pProps = m_pInput->SampleProps();
@@ -1998,9 +2054,11 @@ HRESULT CLAVAudio::Receive(IMediaSample *pIn)
     {
         DbgLog((LOG_TRACE, 10, L"::Receive(): Input sample contained media type, dynamic format change..."));
         CMediaType mt(*pmt);
-        m_pInput->SetMediaType(&mt);
+        hr = m_pInput->SetMediaType(&mt);
         DeleteMediaType(pmt);
         pmt = nullptr;
+        if (FAILED(hr))
+            return hr;
         m_buff.Clear();
 
         m_bQueueResync = TRUE;
@@ -2385,10 +2443,14 @@ HRESULT CLAVAudio::Decode(const BYTE *pDataBuffer, int buffsize, int &consumed, 
         int w = m_raData.audio_framesize;
         int h = m_raData.sub_packet_h;
         int sps = m_raData.sub_packet_size;
+        if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > (uint64_t)(INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE))
+            return E_FAIL;
         int len = w * h;
         if (buffsize >= len)
         {
             tmpProcessBuf = (BYTE *)av_mallocz(len + AV_INPUT_BUFFER_PADDING_SIZE);
+            if (!tmpProcessBuf)
+                return E_OUTOFMEMORY;
 
             // "genr" deinterleaving is used for COOK and ATRAC
             if (m_raData.deint_id == MKBETAG('g', 'e', 'n', 'r'))
@@ -2673,7 +2735,7 @@ HRESULT CLAVAudio::DecodeReceive(HRESULT *hrDeliver)
             {
                 for (int ch = 0; ch < out.layout.nb_channels; ++ch)
                 {
-                    *pDataOut = (float)((double *)m_pFrame->data[0])[ch + i * m_pAVCtx->ch_layout.nb_channels];
+                    *pDataOut = (float)((double *)m_pFrame->data[0])[ch + i * out.layout.nb_channels];
                     pDataOut++;
                 }
             }
@@ -2973,7 +3035,7 @@ HRESULT CLAVAudio::Deliver(BufferDetails &buffer)
                 }
             }
             // Try 5.1 back fallback format
-            if (buffer.layout.u.mask == AV_CH_LAYOUT_5POINT1)
+            if (hr != S_OK && buffer.layout.order == AV_CHANNEL_ORDER_NATIVE && buffer.layout.u.mask == AV_CH_LAYOUT_5POINT1)
             {
                 DbgLog((LOG_TRACE, 1, L"-> Trying to fallback to 5.1 back"));
                 buffer.layout.u.mask = AV_CH_LAYOUT_5POINT1_BACK;
@@ -2983,7 +3045,7 @@ HRESULT CLAVAudio::Deliver(BufferDetails &buffer)
                 goto retry_qa;
             }
             // more then 8 channel, try 7.1 fallback format
-            if (buffer.layout.nb_channels > 8)
+            if (hr != S_OK && buffer.layout.nb_channels > 8)
             {
                 DbgLog((LOG_TRACE, 1, L"-> Trying to fallback to 7.1 (have more then 8 channel)"));
                 mt = CreateMediaType(buffer.sfFormat, buffer.dwSamplesPerSec, 8,
@@ -3049,6 +3111,20 @@ HRESULT CLAVAudio::Deliver(BufferDetails &buffer)
             }
         }
         m_pOutput->SetMediaType(&mt);
+        if (buffer.bBuffer->GetCount() > (DWORD)pOut->GetSize())
+        {
+            SafeRelease(&pOut);
+            pDataOut = nullptr;
+            if (FAILED(hr = ReconnectOutput((long)buffer.bBuffer->GetCount(), mt)))
+                return hr;
+            if (FAILED(hr = GetDeliveryBuffer(&pOut, &pDataOut)))
+                return E_FAIL;
+            if (buffer.bBuffer->GetCount() > (DWORD)pOut->GetSize())
+            {
+                hr = E_FAIL;
+                goto done;
+            }
+        }
         pOut->SetMediaType(&mt);
     }
 
