@@ -513,9 +513,11 @@ HRESULT CLAVAudio::ParseRealAudioHeader(const BYTE *extra, const size_t extralen
         // Tag info in v4
         if (version == 4)
         {
-            if (fmt >= end)
+            if (end - fmt < 5)
                 return VFW_E_UNSUPPORTED_AUDIO;
             int len = *fmt++;
+            if (len < 4 || len >= end - fmt)
+                return VFW_E_UNSUPPORTED_AUDIO;
             m_raData.deint_id = AV_RB32(fmt);
             if (len >= end - fmt)
                 return VFW_E_UNSUPPORTED_AUDIO;
@@ -527,19 +529,24 @@ HRESULT CLAVAudio::ParseRealAudioHeader(const BYTE *extra, const size_t extralen
         }
         else if (version == 5)
         {
+            if (end - fmt < 8)
+                return VFW_E_UNSUPPORTED_AUDIO;
             m_raData.deint_id = AV_RB32(fmt);
             fmt += 4;
             fmt += 4;
         }
-        fmt += 3;
-        if (version == 5)
-            fmt++;
+        const ptrdiff_t tailSkip = (version == 5) ? 4 : 3;
+        if (end - fmt < tailSkip)
+            return VFW_E_UNSUPPORTED_AUDIO;
+        fmt += tailSkip;
 
         size_t ra_extralen = (end - fmt >= 4) ? min((size_t)(end - (fmt + 4)), (size_t)AV_RB32(fmt)) : 0;
         if (ra_extralen > 0)
         {
-            m_pAVCtx->extradata_size = (int)ra_extralen;
             m_pAVCtx->extradata = (uint8_t *)av_mallocz(ra_extralen + AV_INPUT_BUFFER_PADDING_SIZE);
+            if (!m_pAVCtx->extradata)
+                return E_OUTOFMEMORY;
+            m_pAVCtx->extradata_size = (int)ra_extralen;
             memcpy(m_pAVCtx->extradata, fmt + 4, ra_extralen);
         }
     }

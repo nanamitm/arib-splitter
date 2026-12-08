@@ -42,9 +42,12 @@ HRESULT CLAVAudioSettingsProp::OnConnect(IUnknown *pUnk)
         return E_POINTER;
     }
     ASSERT(m_pAudioSettings == nullptr);
+    HRESULT hr = pUnk->QueryInterface(&m_pAudioSettings);
+    if (FAILED(hr))
+        return hr;
     // The dual mono interface is fork specific, so treat it as optional.
     pUnk->QueryInterface(&m_pDualMono);
-    return pUnk->QueryInterface(&m_pAudioSettings);
+    return S_OK;
 }
 
 HRESULT CLAVAudioSettingsProp::OnDisconnect()
@@ -649,7 +652,7 @@ INT_PTR CLAVAudioMixingProp::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wPara
         if (HIWORD(wParam) == CBN_SELCHANGE && LOWORD(wParam) == IDC_OUTPUT_SPEAKERS)
         {
             lValue = SendDlgItemMessage(m_Dlg, LOWORD(wParam), CB_GETCURSEL, 0, 0);
-            if (dwSpkLayouts[lValue] != m_dwSpeakerLayout)
+            if (lValue >= 0 && lValue < (LRESULT)countof(dwSpkLayouts) && dwSpkLayouts[lValue] != m_dwSpeakerLayout)
             {
                 SetDirty();
             }
@@ -880,13 +883,18 @@ INT_PTR CLAVAudioFormatsProp::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wPar
             switch (hdr->code)
             {
             case LVN_ITEMCHANGED:
+            {
                 LPNMLISTVIEW nmlv = (LPNMLISTVIEW)lParam;
-                bool check = ListView_GetCheckState(hdr->hwndFrom, nmlv->iItem) ? true : false;
-                if (check != m_bFormats[nmlv->iItem])
+                if (nmlv->iItem >= 0 && nmlv->iItem < Codec_AudioNB)
                 {
-                    SetDirty();
+                    bool check = ListView_GetCheckState(hdr->hwndFrom, nmlv->iItem) ? true : false;
+                    if (check != m_bFormats[nmlv->iItem])
+                    {
+                        SetDirty();
+                    }
                 }
                 return TRUE;
+            }
             }
         }
         break;
