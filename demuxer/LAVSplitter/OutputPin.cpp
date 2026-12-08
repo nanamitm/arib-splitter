@@ -462,10 +462,9 @@ DWORD CLAVOutputPin::ThreadProc()
             }
 
             // We need to check cnt instead of pPacket, since it can be nullptr for EndOfStream
-            if (m_hrDeliver == S_OK && cnt > 0)
+            if (m_hrDeliver.load() == S_OK && !m_fFlushing.load() && cnt > 0)
             {
-                ASSERT(!m_fFlushing);
-                m_fFlushed = false;
+                m_fFlushed.store(false);
 
                 // flushing can still start here, to release a blocked deliver call
                 HRESULT hr = pPacket ? DeliverPacket(pPacket) : DeliverEndOfStream();
@@ -473,7 +472,7 @@ DWORD CLAVOutputPin::ThreadProc()
                 // .. so, wait until flush finished
                 m_eEndFlush.Wait();
 
-                if (hr != S_OK && !m_fFlushed)
+                if (hr != S_OK && !m_fFlushed.load())
                 {
                     DbgLog((LOG_TRACE, 10, L"OutputPin::ThreadProc(): Delivery failed on %s pin, hr: %0#.8x",
                             CBaseDemuxer::CStreamList::ToStringW(GetPinType()), hr));
@@ -546,7 +545,7 @@ HRESULT CLAVOutputPin::DeliverPacket(Packet *pPacket)
             ALLOCATOR_PROPERTIES props, actual;
             CHECK_HR(hr = m_pAllocator->GetProperties(&props));
             // Give us 2 times the requested size, so we don't resize every time
-            props.cbBuffer = nBytes * 2;
+            props.cbBuffer = (nBytes <= LONG_MAX / 2) ? (nBytes * 2) : nBytes;
             if (props.cBuffers > 1)
             {
                 CHECK_HR(hr = __super::DeliverBeginFlush());
@@ -554,8 +553,18 @@ HRESULT CLAVOutputPin::DeliverPacket(Packet *pPacket)
             }
             CHECK_HR(hr = m_pAllocator->Decommit());
             CHECK_HR(hr = m_pAllocator->SetProperties(&props, &actual));
+            if (actual.cbBuffer < nBytes)
+            {
+                hr = E_FAIL;
+                goto done;
+            }
             CHECK_HR(hr = m_pAllocator->Commit());
             CHECK_HR(hr = GetDeliveryBuffer(&pSample, nullptr, nullptr, 0));
+            if (nBytes > pSample->GetSize())
+            {
+                hr = E_FAIL;
+                goto done;
+            }
         }
 
         // Fill the sample

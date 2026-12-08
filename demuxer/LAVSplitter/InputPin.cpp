@@ -281,7 +281,14 @@ HRESULT CLAVInputPin::GetAVIOContext(AVIOContext **ppContext)
     if (!m_pAVIOContext)
     {
         uint8_t *buffer = (uint8_t *)av_mallocz(READ_BUFFER_SIZE + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (!buffer)
+            return E_OUTOFMEMORY;
         m_pAVIOContext = avio_alloc_context(buffer, READ_BUFFER_SIZE, 0, this, Read, nullptr, Seek);
+        if (!m_pAVIOContext)
+        {
+            av_free(buffer);
+            return E_OUTOFMEMORY;
+        }
 
         LONGLONG total = 0;
         LONGLONG available = 0;

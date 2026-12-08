@@ -96,6 +96,11 @@ STDMETHODIMP CLAVSplitter::Close()
     m_State = State_Stopped;
     DeleteOutputs();
 
+    m_bStopValid = FALSE;
+    m_rtLastStart = m_rtLastStop = _I64_MIN;
+    m_LastSeekers.clear();
+    m_dRate = 1.0;
+
     SafeRelease(&m_pDemuxer);
 
     return S_OK;
@@ -521,7 +526,7 @@ STDMETHODIMP CLAVSplitter::CompleteInputConnection()
     if (!m_bRuntimeConfig && CheckApplicationBlackList(LAVF_REGISTRY_KEY L"\\Blacklist"))
         return E_FAIL;
 
-    SAFE_DELETE(m_pDemuxer);
+    SafeRelease(&m_pDemuxer);
 
     AVIOContext *pContext = nullptr;
 
@@ -562,6 +567,7 @@ STDMETHODIMP CLAVSplitter::CompleteInputConnection()
     m_pInput->SetOpening(false);
     if (FAILED(hr))
     {
+        SAFE_CO_FREE(pszFileName);
         SAFE_DELETE(pDemux);
         return hr;
     }
@@ -760,6 +766,7 @@ STDMETHODIMP CLAVSplitter::DeleteOutputs()
     // Release pins
     for (CLAVOutputPin *pPin : m_pPins)
     {
+        pPin->Inactive();
         if (IPin *pPinTo = pPin->GetConnected())
             pPinTo->Disconnect();
         pPin->Disconnect();
@@ -1131,7 +1138,8 @@ STDMETHODIMP CLAVSplitter::Stop()
 
     DeliverBeginFlush();
     // Initialization can also be blocked in input I/O. Cancel it before waiting.
-    m_ePlaybackInit.Wait();
+    if (ThreadExists())
+        m_ePlaybackInit.Wait();
     CAMThread::CallWorker(CMD_EXIT);
     CAMThread::Close();
     DeliverEndFlush();
@@ -1172,8 +1180,14 @@ STDMETHODIMP CLAVSplitter::Pause()
 
         // Create demuxing thread
         if (!ThreadExists())
+        {
             m_ePlaybackInit.Reset();
-        Create();
+            if (!Create())
+            {
+                m_ePlaybackInit.Set();
+                return E_FAIL;
+            }
+        }
     }
 
     return S_OK;
@@ -1508,21 +1522,26 @@ STDMETHODIMP CLAVSplitter::RenameOutputPin(DWORD TrackNumSrc, DWORD TrackNumDst,
 
     CLAVOutputPin *pPin = GetOutputPin(TrackNumSrc);
 
-    DbgLog((LOG_TRACE, 20, L"::RenameOutputPin() - Switching %s Stream %d to %d",
-            CBaseDemuxer::CStreamList::ToStringW(pPin->GetPinType()), TrackNumSrc, TrackNumDst));
     // Output Pin was found
     // Stop the Graph, remove the old filter, render the graph again, start it up again
     // This only works on pins that were connected before, or the filter graph could .. well, break
     if (pPin && pPin->IsConnected())
     {
+        DbgLog((LOG_TRACE, 20, L"::RenameOutputPin() - Switching %s Stream %d to %d",
+                CBaseDemuxer::CStreamList::ToStringW(pPin->GetPinType()), TrackNumSrc, TrackNumDst));
+        if (!m_pGraph)
+            return E_UNEXPECTED;
+
         bool reselectSubsAtEnd = false;
 
         HRESULT hr = S_OK;
 
         IMediaControl *pControl = nullptr;
         hr = m_pGraph->QueryInterface(IID_IMediaControl, (void **)&pControl);
+        if (FAILED(hr) || !pControl)
+            return FAILED(hr) ? hr : E_NOINTERFACE;
 
-        FILTER_STATE oldState;
+        FILTER_STATE oldState = State_Stopped;
         // Get the graph state
         // If the graph is in transition, we'll get the next state, not the previous
         hr = pControl->GetState(10, (OAFilterState *)&oldState);
@@ -1568,7 +1587,7 @@ STDMETHODIMP CLAVSplitter::RenameOutputPin(DWORD TrackNumSrc, DWORD TrackNumDst,
         // Audio Filters get their connected filter removed
         // This way we make sure we reconnect to the proper filter
         // Other filters just disconnect and try to reconnect later on
-        PIN_INFO pInfo;
+        PIN_INFO pInfo = {};
         hr = pPin->GetConnected()->QueryPinInfo(&pInfo);
         if (FAILED(hr))
         {
@@ -1627,10 +1646,7 @@ STDMETHODIMP CLAVSplitter::RenameOutputPin(DWORD TrackNumSrc, DWORD TrackNumDst,
             pPin->SendMediaType(mt);
             DbgLog((LOG_TRACE, 20, L"::RenameOutputPin() - Sending new Media Type"));
         }
-        if (SUCCEEDED(hr) && pInfo.pFilter)
-        {
-            pInfo.pFilter->Release();
-        }
+        SafeRelease(&pInfo.pFilter);
 
     resumegraph:
         Unlock();
@@ -1705,6 +1721,9 @@ STDMETHODIMP CLAVSplitter::Enable(long lIndex, DWORD dwFlags)
     int i, j;
     for (i = 0, j = 0; i < CBaseDemuxer::unknown; i++)
     {
+        if (i == CBaseDemuxer::video_el && !m_settings.DemuxEnhancementLayer)
+            continue;
+
         CBaseDemuxer::CStreamList *streams = m_pDemuxer->GetStreams((CBaseDemuxer::StreamType)i);
         if (!streams)
             continue;
@@ -1746,8 +1765,7 @@ STDMETHODIMP CLAVSplitter::Enable(long lIndex, DWORD dwFlags)
         {
             // Perform a seek to the start of the new title
             IMediaSeeking *pSeek = nullptr;
-            hr = m_pGraph->QueryInterface(&pSeek);
-            if (SUCCEEDED(hr))
+            if (m_pGraph && SUCCEEDED(m_pGraph->QueryInterface(&pSeek)) && pSeek)
             {
                 LONGLONG current = 0;
                 pSeek->SetPositions(&current, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning);
@@ -1773,6 +1791,8 @@ STDMETHODIMP CLAVSplitter::Info(long lIndex, AM_MEDIA_TYPE **ppmt, DWORD *pdwFla
             continue;
 
         CBaseDemuxer::CStreamList *streams = m_pDemuxer->GetStreams((CBaseDemuxer::StreamType)i);
+        if (!streams)
+            continue;
         int cnt = (int)streams->size();
 
         if (lIndex >= j && lIndex < j + cnt)
@@ -2063,7 +2083,7 @@ STDMETHODIMP CLAVSplitter::GetPreferredLanguages(LPWSTR *ppLanguages)
 
 STDMETHODIMP CLAVSplitter::SetPreferredLanguages(LPCWSTR pLanguages)
 {
-    m_settings.prefAudioLangs = std::wstring(pLanguages);
+    m_settings.prefAudioLangs = pLanguages ? std::wstring(pLanguages) : std::wstring();
     return SaveSettings();
 }
 
@@ -2086,7 +2106,7 @@ STDMETHODIMP CLAVSplitter::GetPreferredSubtitleLanguages(LPWSTR *ppLanguages)
 
 STDMETHODIMP CLAVSplitter::SetPreferredSubtitleLanguages(LPCWSTR pLanguages)
 {
-    m_settings.prefSubLangs = std::wstring(pLanguages);
+    m_settings.prefSubLangs = pLanguages ? std::wstring(pLanguages) : std::wstring();
     return SaveSettings();
 }
 
@@ -2187,6 +2207,8 @@ STDMETHODIMP_(BOOL) CLAVSplitter::GetFixBrokenHDPVR()
 
 STDMETHODIMP_(BOOL) CLAVSplitter::IsFormatEnabled(LPCSTR strFormat)
 {
+    if (!strFormat)
+        return FALSE;
     std::string format(strFormat);
     if (m_settings.formats.find(format) != m_settings.formats.end())
     {
@@ -2197,6 +2219,8 @@ STDMETHODIMP_(BOOL) CLAVSplitter::IsFormatEnabled(LPCSTR strFormat)
 
 STDMETHODIMP_(HRESULT) CLAVSplitter::SetFormatEnabled(LPCSTR strFormat, BOOL bEnabled)
 {
+    if (!strFormat)
+        return E_POINTER;
     std::string format(strFormat);
     if (m_settings.formats.find(format) != m_settings.formats.end())
     {
@@ -2236,7 +2260,7 @@ STDMETHODIMP CLAVSplitter::GetAdvancedSubtitleConfig(LPWSTR *ppAdvancedConfig)
 
 STDMETHODIMP CLAVSplitter::SetAdvancedSubtitleConfig(LPCWSTR pAdvancedConfig)
 {
-    m_settings.subtitleAdvanced = std::wstring(pAdvancedConfig);
+    m_settings.subtitleAdvanced = pAdvancedConfig ? std::wstring(pAdvancedConfig) : std::wstring();
     return SaveSettings();
 }
 
@@ -2254,9 +2278,12 @@ STDMETHODIMP_(BOOL) CLAVSplitter::GetUseAudioForHearingVisuallyImpaired()
 STDMETHODIMP CLAVSplitter::SetMaxQueueMemSize(DWORD dwMaxSize)
 {
     m_settings.QueueMaxMemSize = dwMaxSize;
-    for (auto it = m_pPins.begin(); it != m_pPins.end(); it++)
     {
-        (*it)->SetQueueSizes();
+        CAutoLock pinLock(&m_csPins);
+        for (auto it = m_pPins.begin(); it != m_pPins.end(); it++)
+        {
+            (*it)->SetQueueSizes();
+        }
     }
     return SaveSettings();
 }
@@ -2353,10 +2380,11 @@ STDMETHODIMP CLAVSplitter::GetFormats(LPSTR **formats, UINT *nFormats)
     {
         for (size_t j = 0; j < i; j++)
         {
-            CoTaskMemFree((*formats)[i]);
+            CoTaskMemFree((*formats)[j]);
         }
         CoTaskMemFree(*formats);
         *formats = nullptr;
+        *nFormats = 0;
 
         return E_OUTOFMEMORY;
     }
@@ -2378,9 +2406,12 @@ STDMETHODIMP_(DWORD) CLAVSplitter::GetNetworkStreamAnalysisDuration()
 STDMETHODIMP CLAVSplitter::SetMaxQueueSize(DWORD dwMaxSize)
 {
     m_settings.QueueMaxPackets = dwMaxSize;
-    for (auto it = m_pPins.begin(); it != m_pPins.end(); it++)
     {
-        (*it)->SetQueueSizes();
+        CAutoLock pinLock(&m_csPins);
+        for (auto it = m_pPins.begin(); it != m_pPins.end(); it++)
+        {
+            (*it)->SetQueueSizes();
+        }
     }
     return SaveSettings();
 }
