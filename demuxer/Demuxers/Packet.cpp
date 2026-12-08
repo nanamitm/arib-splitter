@@ -44,8 +44,13 @@ int Packet::SetDataSize(int len)
     if (!m_Packet)
     {
         m_Packet = av_packet_alloc();
-        if (av_new_packet(m_Packet, len) < 0)
+        if (!m_Packet)
             return -1;
+        if (av_new_packet(m_Packet, len) < 0)
+        {
+            av_packet_free(&m_Packet);
+            return -1;
+        }
     }
     else
     {
@@ -81,12 +86,20 @@ int Packet::SetPacket(AVPacket *pkt)
 
 int Packet::Append(Packet *ptr)
 {
+    if (!ptr)
+        return -1;
     return AppendData(ptr->GetData(), ptr->GetDataSize());
 }
 
 int Packet::AppendData(const void *ptr, int len)
 {
+    if (len == 0)
+        return 0;
+    if (!ptr || len < 0)
+        return -1;
     int prevSize = GetDataSize();
+    if (prevSize < 0 || prevSize > INT_MAX - len)
+        return -1;
     int ret = SetDataSize(prevSize + len);
     if (ret < 0)
         return ret;

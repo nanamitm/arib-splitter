@@ -2395,10 +2395,7 @@ STDMETHODIMP CLAVFDemuxer::InitAVFormat(LPCOLESTR pszFileName, BOOL bForce)
     }
     av_freep(&icy_headers);
 
-    SAFE_CO_FREE(m_stOrigParser);
-    m_stOrigParser = (enum AVStreamParseType *)CoTaskMemAlloc(m_avFormat->nb_streams * sizeof(enum AVStreamParseType));
-    if (!m_stOrigParser)
-        return E_OUTOFMEMORY;
+    m_stOrigParser.assign(m_avFormat->nb_streams, AVSTREAM_PARSE_NONE);
 
     for (unsigned int idx = 0; idx < m_avFormat->nb_streams; ++idx)
     {
@@ -2600,7 +2597,7 @@ void CLAVFDemuxer::CleanupAVFormat()
         AbortOpening(1, 5);
         avformat_close_input(&m_avFormat);
     }
-    SAFE_CO_FREE(m_stOrigParser);
+    m_stOrigParser.clear();
 
     FlushDOVIRPUMergeQueues();
     if (m_DOVI.bsf)
@@ -2822,7 +2819,7 @@ void CLAVFDemuxer::SettingsChanged(ILAVFSettingsInternal *pSettings)
         {
             UpdateParserFlags(st);
         }
-        else if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+        else if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && idx < m_stOrigParser.size())
         {
             av_lav_stream_parser_set_needed(st, m_stOrigParser[idx]);
         }
@@ -2942,37 +2939,65 @@ STDMETHODIMP CLAVFDemuxer::CreatePacketMediaType(Packet *pPacket, enum AVCodecID
                     wfex->wfex.cbSize = extradata_size;
                     memcpy((BYTE *)wfex + sizeof(WAVEFORMATEXFFMPEG), extradata, extradata_size);
                 }
-                else if (pmt->formattype == FORMAT_VorbisFormat2)
+                else if (pmt->formattype == FORMAT_VorbisFormat2 && extradata_size > 0)
                 {
                     BYTE *p = extradata;
+                    const BYTE *end = extradata + extradata_size;
                     std::vector<int> sizes;
+                    bool valid = true;
                     for (BYTE n = *p++; n > 0; n--)
                     {
                         int size = 0;
                         // Xiph Lacing
+                        BYTE b = 0;
                         do
                         {
-                            size += *p;
-                        } while (*p++ == 0xFF);
+                            if (p >= end || size > INT_MAX - 0xFF)
+                            {
+                                valid = false;
+                                break;
+                            }
+                            b = *p++;
+                            size += b;
+                        } while (b == 0xFF);
+                        if (!valid)
+                            break;
                         sizes.push_back(size);
                     }
 
-                    int totalsize = 0;
-                    for (size_t i = 0; i < sizes.size(); i++)
-                        totalsize += sizes[i];
-
-                    sizes.push_back(extradata_size - (int)(p - extradata) - totalsize);
-                    totalsize += sizes[sizes.size() - 1];
-
-                    // 3 blocks is the currently valid Vorbis format
-                    if (sizes.size() == 3)
+                    if (valid)
                     {
-                        VORBISFORMAT2 *pvf2 =
-                            (VORBISFORMAT2 *)pmt->ReallocFormatBuffer(sizeof(VORBISFORMAT2) + totalsize);
-                        BYTE *p2 = (BYTE *)pvf2 + sizeof(VORBISFORMAT2);
-                        for (unsigned int i = 0; i < sizes.size(); p += sizes[i], p2 += sizes[i], i++)
+                        int totalsize = 0;
+                        for (size_t i = 0; i < sizes.size(); i++)
                         {
-                            memcpy(p2, p, pvf2->HeaderSize[i] = sizes[i]);
+                            if (sizes[i] < 0 || totalsize > extradata_size - sizes[i])
+                            {
+                                valid = false;
+                                break;
+                            }
+                            totalsize += sizes[i];
+                        }
+
+                        int remaining = extradata_size - (int)(p - extradata) - totalsize;
+                        if (valid && remaining >= 0)
+                        {
+                            sizes.push_back(remaining);
+                            totalsize += remaining;
+
+                            // 3 blocks is the currently valid Vorbis format
+                            if (sizes.size() == 3 && totalsize >= 0)
+                            {
+                                VORBISFORMAT2 *pvf2 =
+                                    (VORBISFORMAT2 *)pmt->ReallocFormatBuffer(sizeof(VORBISFORMAT2) + totalsize);
+                                if (pvf2)
+                                {
+                                    BYTE *p2 = (BYTE *)pvf2 + sizeof(VORBISFORMAT2);
+                                    for (unsigned int i = 0; i < sizes.size(); p += sizes[i], p2 += sizes[i], i++)
+                                    {
+                                        memcpy(p2, p, pvf2->HeaderSize[i] = sizes[i]);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2983,36 +3008,69 @@ STDMETHODIMP CLAVFDemuxer::CreatePacketMediaType(Packet *pPacket, enum AVCodecID
                 }
             }
         }
-        if (paramchange)
+        if (paramchange && paramchange_size >= 4)
         {
-            uint32_t flags = AV_RL32(paramchange);
+            const BYTE *pc = paramchange;
+            int pcRemaining = paramchange_size;
+            uint32_t flags = AV_RL32(pc);
             int channels = 0, sample_rate = 0, width = 0, height = 0, aspect_num = 0, aspect_den = 0;
-            paramchange += 4;
+            pc += 4;
+            pcRemaining -= 4;
             if (flags & AV_SIDE_DATA_PARAM_CHANGE_CHANNEL_COUNT)
             {
-                channels = AV_RL32(paramchange);
-                paramchange += 4;
+                if (pcRemaining >= 4)
+                {
+                    channels = AV_RL32(pc);
+                    pc += 4;
+                    pcRemaining -= 4;
+                }
+                else
+                    pcRemaining = 0;
             }
             if (flags & AV_SIDE_DATA_PARAM_CHANGE_CHANNEL_LAYOUT)
             {
-                paramchange += 8;
+                if (pcRemaining >= 8)
+                {
+                    pc += 8;
+                    pcRemaining -= 8;
+                }
+                else
+                    pcRemaining = 0;
             }
             if (flags & AV_SIDE_DATA_PARAM_CHANGE_SAMPLE_RATE)
             {
-                sample_rate = AV_RL32(paramchange);
-                paramchange += 4;
+                if (pcRemaining >= 4)
+                {
+                    sample_rate = AV_RL32(pc);
+                    pc += 4;
+                    pcRemaining -= 4;
+                }
+                else
+                    pcRemaining = 0;
             }
             if (flags & AV_SIDE_DATA_PARAM_CHANGE_DIMENSIONS)
             {
-                width = AV_RL32(paramchange);
-                height = AV_RL32(paramchange + 4);
-                paramchange += 8;
+                if (pcRemaining >= 8)
+                {
+                    width = AV_RL32(pc);
+                    height = AV_RL32(pc + 4);
+                    pc += 8;
+                    pcRemaining -= 8;
+                }
+                else
+                    pcRemaining = 0;
             }
             if (flags & AV_SIDE_DATA_PARAM_CHANGE_ASPECTRATIO)
             {
-                aspect_num = AV_RL32(paramchange);
-                aspect_den = AV_RL32(paramchange + 4);
-                paramchange += 8;
+                if (pcRemaining >= 8)
+                {
+                    aspect_num = AV_RL32(pc);
+                    aspect_den = AV_RL32(pc + 4);
+                    pc += 8;
+                    pcRemaining -= 8;
+                }
+                else
+                    pcRemaining = 0;
             }
             if (pmt->majortype == MEDIATYPE_Video)
             {
@@ -3084,16 +3142,16 @@ STDMETHODIMP CLAVFDemuxer::ParseICYMetadataPacket()
     {
         std::string icyData(icy_data);
         size_t idx = icyData.find("StreamTitle");
-        if (idx != std::string::npos)
+        if (idx != std::string::npos && idx + 12 <= icyData.size())
         {
             // strip StreamTitle token and =
             std::string value = icyData.substr(idx + 12);
             idx = value.find_first_of(";");
             if (idx != std::string::npos)
                 value = value.substr(0, idx);
-            if (value[0] == '\'' || value[0] == '"')
+            if (!value.empty() && (value[0] == '\'' || value[0] == '"'))
                 value = value.substr(1);
-            if (value[value.length() - 1] == '\'' || value[value.length() - 1] == '"')
+            if (!value.empty() && (value[value.length() - 1] == '\'' || value[value.length() - 1] == '"'))
                 value = value.substr(0, value.length() - 1);
             if (value.length() > 0)
             {
