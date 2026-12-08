@@ -258,7 +258,7 @@ class CLAVFDemuxer
 
     REFERENCE_TIME m_rtCurrent = 0;
 
-    AVStreamParseType *m_stOrigParser = nullptr;
+    std::vector<AVStreamParseType> m_stOrigParser;
 
     CFontInstaller *m_pFontInstaller = nullptr;
     ILAVFSettingsInternal *m_pSettings = nullptr;
