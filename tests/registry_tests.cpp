@@ -11,31 +11,50 @@ struct RegistrySandbox
 {
     std::wstring path;
     HKEY root = nullptr, classes = nullptr, machine = nullptr;
-    RegistrySandbox()
-    {
-        path = L"Software\\ARIBSplitterTests\\" + std::to_wstring(GetCurrentProcessId());
-        check(RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &root,
-                              nullptr) == 0,
-              "sandbox root");
-        check(RegCreateKeyExW(root, L"Classes", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &classes, nullptr) == 0,
-              "classes root");
-        check(RegCreateKeyExW(root, L"Machine", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &machine, nullptr) == 0,
-              "machine root");
-        check(RegOverridePredefKey(HKEY_CLASSES_ROOT, classes) == 0, "redirect HKCR");
-        check(RegOverridePredefKey(HKEY_LOCAL_MACHINE, machine) == 0, "redirect HKLM");
-    }
-    ~RegistrySandbox()
+    void cleanup()
     {
         RegOverridePredefKey(HKEY_CLASSES_ROOT, nullptr);
         RegOverridePredefKey(HKEY_LOCAL_MACHINE, nullptr);
         if (classes)
+        {
             RegCloseKey(classes);
+            classes = nullptr;
+        }
         if (machine)
+        {
             RegCloseKey(machine);
+            machine = nullptr;
+        }
         if (root)
+        {
             RegCloseKey(root);
-        RegDeleteTreeW(HKEY_CURRENT_USER, path.c_str());
+            root = nullptr;
+        }
+        if (!path.empty())
+            RegDeleteTreeW(HKEY_CURRENT_USER, path.c_str());
     }
+    RegistrySandbox()
+    {
+        try
+        {
+            path = L"Software\\ARIBSplitterTests\\" + std::to_wstring(GetCurrentProcessId());
+            check(RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &root,
+                                  nullptr) == 0,
+                  "sandbox root");
+            check(RegCreateKeyExW(root, L"Classes", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &classes, nullptr) == 0,
+                  "classes root");
+            check(RegCreateKeyExW(root, L"Machine", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &machine, nullptr) == 0,
+                  "machine root");
+            check(RegOverridePredefKey(HKEY_CLASSES_ROOT, classes) == 0, "redirect HKCR");
+            check(RegOverridePredefKey(HKEY_LOCAL_MACHINE, machine) == 0, "redirect HKLM");
+        }
+        catch (...)
+        {
+            cleanup();
+            throw;
+        }
+    }
+    ~RegistrySandbox() { cleanup(); }
 };
 static void set(const std::wstring &path, const wchar_t *name, const std::wstring &value)
 {

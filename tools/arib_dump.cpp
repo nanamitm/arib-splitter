@@ -11,6 +11,8 @@
 #include "moreuuids.h"
 #include <cstdio>
 #include <string>
+#include <cmath>
+#include <cwchar>
 #include <stdexcept>
 #include "BaseDemuxer.h"
 #include "LAVSplitterSettingsInternal.h"
@@ -34,12 +36,39 @@ int wmain(int argc, wchar_t **argv)
     try
     {
         check(argc >= 3, "usage: arib_dump <ARIBSplitter.ax> <file.ts> [maxSeconds]");
-        const double maxSeconds = (argc >= 4) ? _wtof(argv[3]) : 120.0;
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        double maxSeconds = 120.0;
+        if (argc >= 4)
+        {
+            wchar_t *endPtr = nullptr;
+            maxSeconds = wcstod(argv[3], &endPtr);
+            check(endPtr && endPtr != argv[3] && *endPtr == L'\0' && std::isfinite(maxSeconds) && maxSeconds >= 0.0,
+                  "invalid maxSeconds argument");
+        }
+        struct ComGuard
+        {
+            HRESULT hr;
+            ComGuard() : hr(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+            ~ComGuard()
+            {
+                if (SUCCEEDED(hr))
+                    CoUninitialize();
+            }
+        } com;
+        check(SUCCEEDED(com.hr) || com.hr == RPC_E_CHANGED_MODE, "COM init");
 
         // The splitter DLL only provides the settings object; the demuxer itself
         // is the one linked into this executable.
-        HMODULE dll = LoadLibraryExW(argv[1], nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        struct ModuleGuard
+        {
+            HMODULE h = nullptr;
+            ~ModuleGuard()
+            {
+                if (h)
+                    FreeLibrary(h);
+            }
+        } dllGuard;
+        dllGuard.h = LoadLibraryExW(argv[1], nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        HMODULE dll = dllGuard.h;
         check(dll != nullptr, "load splitter DLL");
         auto getClass = reinterpret_cast<HRESULT(STDAPICALLTYPE *)(REFCLSID, REFIID, void **)>(
             GetProcAddress(dll, "DllGetClassObject"));
@@ -55,7 +84,8 @@ int wmain(int argc, wchar_t **argv)
         settings->SetRuntimeConfig(TRUE);
 
         CCritSec lock;
-        CLAVFDemuxer *demuxer = new CLAVFDemuxer(&lock, settings);
+        CComPtr<CLAVFDemuxer> demuxer;
+        demuxer.Attach(new CLAVFDemuxer(&lock, settings));
         demuxer->AddRef();
         check(SUCCEEDED(demuxer->Open(argv[2])), "open input");
 
@@ -87,7 +117,7 @@ int wmain(int argc, wchar_t **argv)
                     isSubtitle = true;
             if (isSubtitle)
             {
-                std::string payload(reinterpret_cast<const char *>(p->GetData()), p->GetDataSize());
+                std::string payload = (p->GetData() && p->GetDataSize() > 0) ? std::string(reinterpret_cast<const char *>(p->GetData()), (size_t)p->GetDataSize()) : std::string();
                 for (auto &c : payload)
                     if (c == '\n' || c == '\r')
                         c = ' ';
@@ -104,7 +134,6 @@ int wmain(int argc, wchar_t **argv)
             if (rt != Packet::INVALID_TIME && rt > limit)
                 break;
         }
-        demuxer->Release();
         return 0;
     }
     catch (const std::exception &e)

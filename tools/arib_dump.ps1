@@ -21,8 +21,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $InputFile = (Resolve-Path -LiteralPath $InputFile).Path
 if (-not $Ini) { $Ini = Join-Path $repoRoot 'settings\ARIBSplitter.ini' }
 $Ini = (Resolve-Path -LiteralPath $Ini).Path
-if ($Output) { $Output = [IO.Path]::GetFullPath($Output) }
-if ($Log) { $Log = [IO.Path]::GetFullPath($Log) }
+if ($Output) { $Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output) }
+if ($Log) { $Log = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Log) }
 
 Push-Location $repoRoot
 try {
@@ -48,10 +48,17 @@ try {
     }
 
     # The demuxer reads its settings from the ini named after the executable.
-    $settings = Get-Content -LiteralPath $Ini | Where-Object { $_ -notmatch '^\s*(DebugLogPath|VerboseLog)\s*=' }
-    $settings = foreach ($line in $settings) {
+    $settings = @(Get-Content -LiteralPath $Ini | Where-Object { $_ -notmatch '^\s*(DebugLogPath|VerboseLog)\s*=' })
+    $insertedLog = $false
+    $settings = @(foreach ($line in $settings) {
         $line
-        if ($Log -and $line -match '^\s*\[ARIB\]\s*$') { "DebugLogPath=$Log" }
+        if ($Log -and -not $insertedLog -and $line -match '^\s*\[ARIB\]\s*$') {
+            "DebugLogPath=$Log"
+            $insertedLog = $true
+        }
+    })
+    if ($Log -and -not $insertedLog) {
+        $settings += @('[ARIB]', "DebugLogPath=$Log")
     }
     Set-Content -LiteralPath (Join-Path $repoRoot 'bin_x64\arib_dump.ini') -Value $settings -Encoding Unicode
 

@@ -30,21 +30,48 @@ $entries = [Collections.Generic.List[object]]::new()
 $demuxerFlags = $null
 $tlogs = Get-ChildItem -Path (Join-Path $repoRoot 'bin_x64') -Recurse -Filter 'CL.command.1.tlog'
 if (-not $tlogs) { throw 'No CL.command.1.tlog under bin_x64. Build ARIBSplitter.sln for Release|x64 first.' }
+# Map project name (tlog directory) to its .vcxproj directory.
+$projectDirs = @{}
+foreach ($proj in (git -C $repoRoot ls-files -- '*.vcxproj')) {
+    $fullProj = [IO.Path]::GetFullPath((Join-Path $repoRoot $proj))
+    $projectDirs[[IO.Path]::GetFileNameWithoutExtension($fullProj).ToUpperInvariant()] = Split-Path -Parent $fullProj
+}
+
 foreach ($tlog in $tlogs) {
+    $projName = (Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent $tlog.FullName))).ToUpperInvariant()
+    $projDir = $projectDirs[$projName]
     $lines = Get-Content -LiteralPath $tlog.FullName -Encoding Unicode
     for ($i = 0; $i + 1 -lt $lines.Count; $i++) {
         if (-not $lines[$i].StartsWith('^')) { continue }
         # The command line ends with the source files it compiled, which each
         # entry adds back on its own.
         $compiled = $lines[$i].Substring(1).Split('|')
-        $flags = @(Split-CommandLine $lines[$i + 1] |
-                   Where-Object { $_ -notmatch $dropped -and $compiled -notcontains $_ })
+        $compiledSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($src in $compiled) { [void]$compiledSet.Add($src) }
+        $baseDir = if ($projDir) { $projDir } else { Split-Path -Parent $compiled[0] }
+        $flags = @(Split-CommandLine $lines[$i + 1] | Where-Object {
+            if ($_ -match $dropped) { return $false }
+            if ($compiledSet.Contains($_)) { return $false }
+            if ($_ -notmatch '^[/\-]') {
+                try {
+                    $resolved = if ([IO.Path]::IsPathRooted($_)) { [IO.Path]::GetFullPath($_) } else { [IO.Path]::GetFullPath((Join-Path $baseDir $_)) }
+                    if ($compiledSet.Contains($resolved)) { return $false }
+                } catch {}
+            }
+            return $true
+        })
         foreach ($src in $compiled) {
             $file = $sources[$src.ToUpperInvariant()]
             if (-not $file) { continue }
-            if ($tlog.FullName -match '\\Demuxers\\' -and -not $demuxerFlags) { $demuxerFlags = $flags }
+            if ($tlog.FullName -match '\\Demuxers\\' -and -not $demuxerFlags) {
+                $demuxerFlags = @($flags | ForEach-Object {
+                    if ($_ -match '^(/I)(.+)$' -and -not [IO.Path]::IsPathRooted($Matches[2])) {
+                        '/I' + [IO.Path]::GetFullPath((Join-Path $baseDir $Matches[2]))
+                    } else { $_ }
+                })
+            }
             $entries.Add([ordered]@{
-                directory = Split-Path -Parent $file
+                directory = $baseDir
                 file      = $file
                 arguments = @('cl.exe') + $flags + @($file)
             })

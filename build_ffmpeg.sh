@@ -32,8 +32,17 @@ make_dirs() (
 # MINGW64 shell instead of UCRT64.
 check_imports() (
   status=0
+  found=0
   for file in lib*/*-lav-*.dll; do
-    for dep in $(objdump -p "$file" | sed -n 's/^[[:space:]]*DLL Name: //p'); do
+    if [ ! -f "$file" ]; then
+      continue
+    fi
+    found=1
+    objdump_out=$(objdump -p "$file") || {
+      echo "objdump failed on $file"
+      exit 1
+    }
+    for dep in $(printf '%s\n' "$objdump_out" | sed -n 's/^[[:space:]]*DLL Name: //p'); do
       case "$(echo "$dep" | tr 'A-Z' 'a-z')" in
       *-lav-*.dll | libwinpthread-1.dll)
         ;;
@@ -48,6 +57,10 @@ check_imports() (
       esac
     done
   done
+  if [ "$found" -eq 0 ]; then
+    echo "No FFmpeg DLLs found matching lib*/*-lav-*.dll"
+    exit 1
+  fi
   exit $status
 )
 
@@ -113,17 +126,24 @@ configure() (
   # not depend on libgcc_s_seh-1.dll.
   EXTRA_LDFLAGS="-static-libgcc"
 
-  # Link zlib statically so the DLLs do not depend on zlib1.dll. ld takes -lz
-  # from the first directory holding libz.dll.a or libz.a, so search one that
-  # holds only the static archive ahead of the toolchain's own lib directory.
+  # Link zlib and bzip2 statically so the DLLs do not depend on zlib1.dll or
+  # libbz2-1.dll. ld takes -lz / -lbz2 from the first directory holding
+  # lib*.dll.a or lib*.a, so search one that holds only the static archives
+  # ahead of the toolchain's own lib directory.
   STATIC_LIBS_DIR="$(pwd)/ffbuild/static-libs"
   ZLIB_ARCHIVE="$(${cross_prefix}gcc -print-file-name=libz.a)"
   if [ ! -f "${ZLIB_ARCHIVE}" ]; then
     echo "Static zlib (libz.a) was not found; install mingw-w64-ucrt-x86_64-zlib"
     exit 1
   fi
+  BZ2_ARCHIVE="$(${cross_prefix}gcc -print-file-name=libbz2.a)"
+  if [ ! -f "${BZ2_ARCHIVE}" ]; then
+    echo "Static bzip2 (libbz2.a) was not found; install mingw-w64-ucrt-x86_64-bzip2"
+    exit 1
+  fi
   mkdir -p "${STATIC_LIBS_DIR}"
   cp -f "${ZLIB_ARCHIVE}" "${STATIC_LIBS_DIR}/"
+  cp -f "${BZ2_ARCHIVE}" "${STATIC_LIBS_DIR}/"
   EXTRA_LDFLAGS="${EXTRA_LDFLAGS} -L${STATIC_LIBS_DIR}"
   THIRDPARTY_ABS="$(cd ../thirdparty/64 && pwd)"
   export PKG_CONFIG_PATH="$PKG_CONFIG_PATH:${THIRDPARTY_ABS}/lib/pkgconfig/"
@@ -136,7 +156,7 @@ configure() (
 )
 
 build() (
-  make -j$NUMBER_OF_PROCESSORS
+  make -j"${NUMBER_OF_PROCESSORS:-1}"
 )
 
 make_dirs
@@ -145,7 +165,7 @@ echo
 echo Building ffmpeg in GCC ${arch} Release config...
 echo
 
-cd ffmpeg
+cd ffmpeg || exit 1
 
 if $clean_build ; then
     clean

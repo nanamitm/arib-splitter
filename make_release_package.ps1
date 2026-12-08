@@ -111,6 +111,14 @@ if (-not (Test-Path -LiteralPath $iniSrc)) {
 if (-not (Test-Path -LiteralPath $aribLicenseSrc -PathType Leaf)) {
     throw "Required package license was not found: $aribLicenseSrc"
 }
+$darkmodeRoot = Join-Path $repoRoot "thirdparty\darkmodelib"
+$darkmodeDocs = Join-Path $darkmodeRoot "docs"
+$darkmodeNote = Join-Path $darkmodeRoot "ARIBSplitter.md"
+$darkmodeRootLicenses = @(Get-ChildItem -LiteralPath $darkmodeRoot -Filter "LICENSE*.md" -File -ErrorAction SilentlyContinue)
+$darkmodeDocLicenses = @(Get-ChildItem -LiteralPath $darkmodeDocs -Filter "LICENSE*.md" -File -ErrorAction SilentlyContinue)
+if (-not (Test-Path -LiteralPath $darkmodeNote -PathType Leaf) -or $darkmodeRootLicenses.Count -eq 0 -or $darkmodeDocLicenses.Count -eq 0) {
+    throw "Required darkmodelib license files were not found under: $darkmodeRoot"
+}
 
 New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
 if (Test-Path -LiteralPath $packageDir) {
@@ -131,12 +139,14 @@ Copy-Item -LiteralPath $iniSrc -Destination (Join-Path $packageDir "ARIBSplitter
 # Load each filter with only the package directory and System32 on the DLL
 # search path, so a runtime DLL that the build output depends on but the
 # package does not ship (such as zlib1.dll) fails here instead of on install.
-Add-Type -Namespace ARIBPackage -Name NativeMethods -MemberDefinition @'
+if (-not ('ARIBPackage.NativeMethods' -as [type])) {
+    Add-Type -Namespace ARIBPackage -Name NativeMethods -MemberDefinition @'
 [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
 public static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
 [DllImport("kernel32.dll")]
 public static extern bool FreeLibrary(IntPtr module);
 '@
+}
 $LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x100
 $LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800
 foreach ($file in $payload | Where-Object { $_ -like "*.ax" }) {
@@ -152,9 +162,13 @@ foreach ($file in $payload | Where-Object { $_ -like "*.ax" }) {
 
 $licenseDir = Join-Path $packageDir "licenses\darkmodelib"
 New-Item -ItemType Directory -Force -Path $licenseDir | Out-Null
-Copy-Item -Path (Join-Path $repoRoot "thirdparty\darkmodelib\LICENSE*.md") -Destination $licenseDir
-Copy-Item -LiteralPath (Join-Path $repoRoot "thirdparty\darkmodelib\ARIBSplitter.md") -Destination $licenseDir
-Copy-Item -Path (Join-Path $repoRoot "thirdparty\darkmodelib\docs\LICENSE*.md") -Destination $licenseDir
+$darkmodeRelPaths = @()
+foreach ($lic in ($darkmodeRootLicenses + $darkmodeDocLicenses)) {
+    Copy-Item -LiteralPath $lic.FullName -Destination (Join-Path $licenseDir $lic.Name)
+    $darkmodeRelPaths += "licenses\darkmodelib\$($lic.Name)"
+}
+Copy-Item -LiteralPath $darkmodeNote -Destination (Join-Path $licenseDir "ARIBSplitter.md")
+$darkmodeRelPaths += "licenses\darkmodelib\ARIBSplitter.md"
 $aribLicenseDir = Join-Path $packageDir "licenses\libaribcaption"
 New-Item -ItemType Directory -Force -Path $aribLicenseDir | Out-Null
 Copy-Item -LiteralPath $aribLicenseSrc -Destination (Join-Path $packageDir $aribLicensePath)
@@ -165,7 +179,7 @@ $manifest = @(
     "Platform: $Platform",
     "",
     "Files:",
-    ($payload + $rootFiles + @("ARIBSplitter.ini", $aribLicensePath) | Sort-Object | ForEach-Object { "  $_" })
+    ($payload + $rootFiles + @("ARIBSplitter.ini", $aribLicensePath) + $darkmodeRelPaths | Sort-Object -Unique | ForEach-Object { "  $_" })
 )
 $manifest | Set-Content -LiteralPath (Join-Path $packageDir "PACKAGE.txt") -Encoding ASCII
 
