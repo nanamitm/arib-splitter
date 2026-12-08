@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <vector>
 #include <string>
 #include "PacketQueue.h"
@@ -118,7 +119,11 @@ class CLAVOutputPin
     void SendMediaType(CMediaType *mt)
     {
         CAutoLock lock(&m_csMT);
-        m_newMT = mt;
+        if (m_newMT != mt)
+        {
+            SAFE_DELETE(m_newMT);
+            m_newMT = mt;
+        }
     }
     void SetStreamMediaType(CMediaType *mt)
     {
@@ -179,11 +184,11 @@ class CLAVOutputPin
     std::string m_containerFormat;
 
     // Flush control
-    bool m_fFlushing = false;
-    bool m_fFlushed = false;
+    std::atomic<bool> m_fFlushing{false};
+    std::atomic<bool> m_fFlushed{false};
     CAMEvent m_eEndFlush{TRUE};
 
-    HRESULT m_hrDeliver = S_OK;
+    std::atomic<HRESULT> m_hrDeliver{S_OK};
 
     int m_nBuffers = 1;
     size_t m_nQueueLow = MIN_PACKETS_IN_QUEUE;

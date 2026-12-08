@@ -490,18 +490,20 @@ HRESULT CStreamParser::ParseAAC(Packet *pPacket)
     return Queue(pPacket);
 }
 
-static const char *read_srt_ts(const char *buf, int *ts_start, int *ts_end, int *x1, int *y1, int *x2, int *y2)
+static const char *read_srt_ts(const char *buf, const char *end, int *ts_start, int *ts_end, int *x1, int *y1, int *x2, int *y2)
 {
     int i, hs, ms, ss, he, me, se;
 
-    for (i = 0; i < 2; i++)
+    for (i = 0; i < 2 && buf < end && *buf; i++)
     {
+        const char *nl = (const char *)memchr(buf, '\n', (size_t)(end - buf));
+        std::string line(buf, nl ? (size_t)(nl - buf) : (size_t)(end - buf));
         /* try to read timestamps in either the first or second line */
-        int c = sscanf_s(buf,
+        int c = sscanf_s(line.c_str(),
                          "%d:%2d:%2d%*1[,.]%3d --> %d:%2d:%2d%*1[,.]%3d"
                          "%*[ ]X1:%u X2:%u Y1:%u Y2:%u",
                          &hs, &ms, &ss, ts_start, &he, &me, &se, ts_end, x1, x2, y1, y2);
-        buf += strcspn(buf, "\n") + 1;
+        buf = nl ? (nl + 1) : end;
         if (c >= 8)
         {
             *ts_start = 100 * (ss + 60 * (ms + 60 * hs)) + *ts_start / 10;
@@ -516,16 +518,21 @@ HRESULT CStreamParser::ParseSRT(Packet *pPacket)
 {
     int ts_start, ts_end, x1 = -1, y1 = -1, x2 = -1, y2 = -1;
 
+    if (!pPacket)
+        return S_FALSE;
+    if (pPacket->GetDataSize() == 0)
+    {
+        SAFE_DELETE(pPacket);
+        return S_FALSE;
+    }
+
     const char *ptr = (const char *)pPacket->GetData();
     const char *end = ptr + pPacket->GetDataSize();
-
-    if (pPacket->GetDataSize() == 0)
-        return S_FALSE;
 
     while (ptr && end > ptr && *ptr)
     {
         // Read the embedded timestamp and find the start of the subtitle
-        ptr = read_srt_ts(ptr, &ts_start, &ts_end, &x1, &y1, &x2, &y2);
+        ptr = read_srt_ts(ptr, end, &ts_start, &ts_end, &x1, &y1, &x2, &y2);
         if (ptr)
         {
             const char *linestart = ptr;
@@ -533,7 +540,8 @@ HRESULT CStreamParser::ParseSRT(Packet *pPacket)
             {
                 if (*ptr != ' ' && *ptr != '\n' && *ptr != '\r')
                 {
-                    ptr += strcspn(ptr, "\n") + 1;
+                    const char *nl = (const char *)memchr(ptr, '\n', (size_t)(end - ptr));
+                    ptr = nl ? (nl + 1) : end;
                 }
                 else
                 {
@@ -541,7 +549,7 @@ HRESULT CStreamParser::ParseSRT(Packet *pPacket)
                         break;
                 }
             }
-            size_t size = ptr - linestart;
+            size_t size = (size_t)(ptr - linestart);
 
             Packet *p = new Packet();
             p->pmt = pPacket->pmt;

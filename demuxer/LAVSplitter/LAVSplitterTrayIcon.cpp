@@ -108,7 +108,7 @@ HMENU CLAVSplitterTrayIcon::GetPopupMenu()
             // Sanitize any tab chars in the chapter name (replace by space)
             // More then one tab in the string messes with the popup menu rendering
             WCHAR *nextMatch, *tabMatch = wcsstr(chapterName, L"\t");
-            while (nextMatch = wcsstr(tabMatch + 1, L"\t"))
+            while (tabMatch && (nextMatch = wcsstr(tabMatch + 1, L"\t")))
             {
                 *tabMatch = L' ';
                 tabMatch = nextMatch;

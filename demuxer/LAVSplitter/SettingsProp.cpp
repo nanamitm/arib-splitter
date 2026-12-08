@@ -115,15 +115,21 @@ HRESULT CLAVSplitterSettingsProp::OnApplyChanges()
 
     SendDlgItemMessage(m_Dlg, IDC_QUEUE_MEM, WM_GETTEXT, LANG_BUFFER_SIZE, (LPARAM)&buffer);
     int maxMem = _wtoi(buffer);
-    CHECK_HR(hr = m_pLAVF->SetMaxQueueMemSize(maxMem));
+    if (maxMem < 0)
+        maxMem = 0;
+    CHECK_HR(hr = m_pLAVF->SetMaxQueueMemSize((DWORD)maxMem));
 
     SendDlgItemMessage(m_Dlg, IDC_QUEUE_PACKETS, WM_GETTEXT, LANG_BUFFER_SIZE, (LPARAM)&buffer);
     int maxPackets = _wtoi(buffer);
-    CHECK_HR(hr = m_pLAVF->SetMaxQueueSize(maxPackets));
+    if (maxPackets < 0)
+        maxPackets = 0;
+    CHECK_HR(hr = m_pLAVF->SetMaxQueueSize((DWORD)maxPackets));
 
     SendDlgItemMessage(m_Dlg, IDC_STREAM_ANADUR, WM_GETTEXT, LANG_BUFFER_SIZE, (LPARAM)&buffer);
     int duration = _wtoi(buffer);
-    CHECK_HR(hr = m_pLAVF->SetNetworkStreamAnalysisDuration(duration));
+    if (duration < 0)
+        duration = 0;
+    CHECK_HR(hr = m_pLAVF->SetNetworkStreamAnalysisDuration((DWORD)duration));
 
     bFlag = (BOOL)SendDlgItemMessage(m_Dlg, IDC_TRAYICON, BM_GETCHECK, 0, 0);
     CHECK_HR(hr = m_pLAVF->SetTrayIcon(bFlag));
@@ -469,7 +475,7 @@ INT_PTR CLAVSplitterSettingsProp::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM 
             SendDlgItemMessage(m_Dlg, LOWORD(wParam), WM_GETTEXT, 100, (LPARAM)&buffer);
             int maxMem = _wtoi(buffer);
             size_t len = wcslen(buffer);
-            if (maxMem == 0 && (buffer[0] != L'0' || len > 1))
+            if (maxMem < 0 || (maxMem == 0 && (buffer[0] != L'0' || len > 1)))
             {
                 SendDlgItemMessage(m_Dlg, LOWORD(wParam), EM_UNDO, 0, 0);
             }
@@ -488,7 +494,7 @@ INT_PTR CLAVSplitterSettingsProp::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM 
             SendDlgItemMessage(m_Dlg, LOWORD(wParam), WM_GETTEXT, 100, (LPARAM)&buffer);
             int maxMem = _wtoi(buffer);
             size_t len = wcslen(buffer);
-            if (maxMem == 0 && (buffer[0] != L'0' || len > 1))
+            if (maxMem < 0 || (maxMem == 0 && (buffer[0] != L'0' || len > 1)))
             {
                 SendDlgItemMessage(m_Dlg, LOWORD(wParam), EM_UNDO, 0, 0);
             }
@@ -507,7 +513,7 @@ INT_PTR CLAVSplitterSettingsProp::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM 
             SendDlgItemMessage(m_Dlg, LOWORD(wParam), WM_GETTEXT, 100, (LPARAM)&buffer);
             int duration = _wtoi(buffer);
             size_t len = wcslen(buffer);
-            if (duration == 0 && (buffer[0] != L'0' || len > 1))
+            if (duration < 0 || (duration == 0 && (buffer[0] != L'0' || len > 1)))
             {
                 SendDlgItemMessage(m_Dlg, LOWORD(wParam), EM_UNDO, 0, 0);
             }
@@ -657,13 +663,18 @@ INT_PTR CLAVSplitterFormatsProp::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM w
             switch (hdr->code)
             {
             case LVN_ITEMCHANGED:
+            {
                 LPNMLISTVIEW nmlv = (LPNMLISTVIEW)lParam;
-                BOOL check = ListView_GetCheckState(hdr->hwndFrom, nmlv->iItem);
-                if (check != m_bFormats[nmlv->iItem])
+                if (m_bFormats && nmlv->iItem >= 0 && (size_t)nmlv->iItem < m_Formats.size())
                 {
-                    SetDirty();
+                    BOOL check = ListView_GetCheckState(hdr->hwndFrom, nmlv->iItem);
+                    if (check != m_bFormats[nmlv->iItem])
+                    {
+                        SetDirty();
+                    }
                 }
                 return TRUE;
+            }
             }
         }
         break;
